@@ -128,6 +128,7 @@ namespace DiyFfb
             inputs["MSFS.Trim.Aileron"] = packet.AilTrimPct;
             inputs["MSFS.Trim.Rudder"] = packet.RudTrimPct;
             inputs["MSFS.OnGround"] = packet.OnGround ? 1.0 : 0.0;
+            inputs["MSFS.MotionSimulation"] = packet.MotionSimulation ? 1.0 : 0.0;
 
             // Plan 23: graph-declared custom vars (MsfsVarDef), keyed by alias.
             // Plan 34: normalize each raw value by its per-alias read range map

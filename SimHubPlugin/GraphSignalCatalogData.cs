@@ -104,6 +104,7 @@ namespace DiyFfb
             "MSFS.Trim.Aileron",
             "MSFS.Trim.Rudder",
             "MSFS.OnGround",
+            "MSFS.MotionSimulation",
             "Grip.TrimHat.Up",
             "Grip.TrimHat.Down",
             "Grip.TrimHat.Left",

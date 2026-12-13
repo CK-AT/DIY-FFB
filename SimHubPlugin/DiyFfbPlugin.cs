@@ -328,6 +328,8 @@ namespace DiyFfb
             public float AilTrimPct;
             public float RudTrimPct;
             public bool OnGround;
+            // A:MOTION SIMULATION - false while MSFS is paused.
+            public bool MotionSimulation;
             // Plan 23: graph-declared custom vars, keyed by alias. Null/empty
             // when no MsfsVarDef vars are declared or none survived registration.
             public IReadOnlyDictionary<string, double> Custom;
@@ -1682,12 +1684,21 @@ namespace DiyFfb
                 AilTrimPct                     = (float)s[(int)MsfsSampleIndex.AilTrimPct],
                 RudTrimPct                     = (float)s[(int)MsfsSampleIndex.RudTrimPct],
                 OnGround                       = s[(int)MsfsSampleIndex.SimOnGround] != 0.0,
+                MotionSimulation               = s[(int)MsfsSampleIndex.MotionSimulation] != 0.0,
                 Custom                         = customs,
                 ReceivedUtc                    = DateTime.UtcNow,
             };
+            MsfsUdpPacket prev;
             lock (msfsLock)
             {
+                prev = latestMsfsPacket;
                 latestMsfsPacket = packet;
+            }
+            if (prev != null)
+            {
+                double gapMs = (packet.ReceivedUtc - prev.ReceivedUtc).TotalMilliseconds;
+                if (gapMs >= FfbGapLogMs)
+                    SimHub.Logging.Current?.Info($"[FlightFFB] SimConnect sample gap {gapMs:0} ms (MOTION SIMULATION={(packet.MotionSimulation ? 1 : 0)}).");
             }
         }
 
@@ -1875,10 +1886,38 @@ namespace DiyFfb
             return value;
         }
 
+        // The ESP32 drops to rest damping after 200 ms without a FlightFFB frame.
+        // Telemetry hitches (scenery loads, sim-frame stalls) can exceed that, so
+        // keep re-sending the last graph outputs for up to FfbTelemetryHoldMs;
+        // the ESP32's own 200 ms timeout still covers a dead plugin/serial link.
+        private const double FfbTelemetryHoldMs = 1000.0;
+        private const double FfbPauseDebounceMs = 250.0;
+        private const double FfbGapLogMs = 150.0;
+        private bool _msfsPausedGateActive;
+        private bool _lastGraphFfbSent;
+        private DateTime _msfsMotionOffSinceUtc = DateTime.MinValue;
+        private DateTime _lastProcessGraphFfbUtc = DateTime.MinValue;
+
+        private static bool IsWithinFfbHold(DateTime utc)
+        {
+            return (DateTime.UtcNow - utc).TotalMilliseconds <= FfbTelemetryHoldMs;
+        }
+
         private void ProcessGraphFfb()
         {
+            // Diagnostic: DataUpdate itself stalling also starves the ESP32.
+            DateTime callUtc = DateTime.UtcNow;
+            if (_lastProcessGraphFfbUtc != DateTime.MinValue && _lastGraphFfbSent)
+            {
+                double callGapMs = (callUtc - _lastProcessGraphFfbUtc).TotalMilliseconds;
+                if (callGapMs >= FfbGapLogMs)
+                    SimHub.Logging.Current?.Info($"[FlightFFB] DataUpdate gap {callGapMs:0} ms.");
+            }
+            _lastProcessGraphFfbUtc = callUtc;
+
             if (ESPsync_serialPort == null || !ESPsync_serialPort.IsOpen)
             {
+                _lastGraphFfbSent = false;
                 return;
             }
 
@@ -1891,17 +1930,46 @@ namespace DiyFfb
             lock (xplaneLock)
             {
                 xpacket = latestXPlanePacket;
-                xplaneFresh = xpacket != null && IsTelemetryFresh(xpacket.ReceivedUtc);
+                xplaneFresh = xpacket != null && IsWithinFfbHold(xpacket.ReceivedUtc);
             }
             bool msfsFresh;
             MsfsUdpPacket mpacket;
             lock (msfsLock)
             {
                 mpacket = latestMsfsPacket;
-                msfsFresh = mpacket != null && IsMsfsTelemetryFresh(mpacket.ReceivedUtc);
+                msfsFresh = mpacket != null && IsWithinFfbHold(mpacket.ReceivedUtc);
             }
             if (!xplaneFresh && !msfsFresh)
             {
+                _lastGraphFfbSent = false;
+                return;
+            }
+
+            // MSFS paused (A:MOTION SIMULATION == 0 for FfbPauseDebounceMs):
+            // stop emitting FlightFFB frames so the ESP32 falls back to rest
+            // damping - the safety damper path, without touching its toggle.
+            // Debounced on entry so a transient 0 can't drop the stick.
+            DateTime nowUtc = DateTime.UtcNow;
+            if (msfsFresh && !mpacket.MotionSimulation)
+            {
+                if (_msfsMotionOffSinceUtc == DateTime.MinValue) _msfsMotionOffSinceUtc = nowUtc;
+            }
+            else
+            {
+                _msfsMotionOffSinceUtc = DateTime.MinValue;
+            }
+            bool msfsPaused = _msfsMotionOffSinceUtc != DateTime.MinValue
+                && (nowUtc - _msfsMotionOffSinceUtc).TotalMilliseconds >= FfbPauseDebounceMs;
+            if (msfsPaused != _msfsPausedGateActive)
+            {
+                _msfsPausedGateActive = msfsPaused;
+                SimHub.Logging.Current?.Info("[FlightFFB] " + (msfsPaused
+                    ? "MSFS paused (MOTION SIMULATION=0): flight FFB gated."
+                    : "MSFS resumed: flight FFB released."));
+            }
+            if (msfsPaused)
+            {
+                _lastGraphFfbSent = false;
                 return;
             }
 
@@ -1920,6 +1988,7 @@ namespace DiyFfb
             SendGraphFfbForFunction(FunctionID.FlightStickRoll);
             SendGraphFfbForFunction(FunctionID.FlightPedals);
             SendGraphFfbForFunction(FunctionID.FlightStickCollective);
+            _lastGraphFfbSent = true;
 
             SendDdsFundamentals();
         }
