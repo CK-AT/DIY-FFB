@@ -26,6 +26,8 @@ ESP32/.vscode/settings.json
 ESP32/.version_no_increment
 ESP32/.version_state.json
 ESP32/include/Version.h
+GripController/.version_state.json
+GripController/include/Version.h
 ESP32/include/Version_Board.h
 ESP32/sim/diy_ffb_protocol_pb2.py
 ProtbufTest/DiyFfbProtocol.cs

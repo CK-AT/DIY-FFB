@@ -5,11 +5,10 @@
 #include "soc/soc_caps.h"
 
 // Project-local variant for GripController — a copy of the framework's
-// lolin_s3_mini variant with one change: USB_VID/USB_PID are #ifndef-guarded so
-// the build flags in platformio.ini (-DUSB_VID/-DUSB_PID) win. The stock
-// variant hard-defines them unguarded, which (with CDC-on-boot forcing a
-// compile-time descriptor) made the custom VID/PID impossible. The fallbacks
-// below match the stock board defaults.
+// lolin_s3_mini variant (arduino-esp32 3.3.12) with one change: USB_VID/USB_PID
+// are #ifndef-guarded so the build flags in platformio.ini (-DUSB_VID/-DUSB_PID)
+// win. The stock variant hard-defines them unguarded. The fallbacks below match
+// the stock board defaults.
 #ifndef USB_VID
 #define USB_VID 0x303a
 #endif
@@ -17,11 +16,14 @@
 #define USB_PID 0x8167
 #endif
 
-static const uint8_t LED_BUILTIN = 47+SOC_GPIO_PIN_COUNT;
-#define BUILTIN_LED  LED_BUILTIN // backward compatibility
-#define LED_BUILTIN LED_BUILTIN  // allow testing #ifdef LED_BUILTIN
-#define RGB_BUILTIN LED_BUILTIN
+static const uint8_t LED_BUILTIN = 47 + SOC_GPIO_PIN_COUNT;
+#define BUILTIN_LED    LED_BUILTIN  // backward compatibility
+#define LED_BUILTIN    LED_BUILTIN  // allow testing #ifdef LED_BUILTIN
+#define RGB_BUILTIN    LED_BUILTIN
 #define RGB_BRIGHTNESS 64
+// This board has a builtin RGB LED that works with a different signal color order
+// Other order options can be found in https://github.com/espressif/arduino-esp32/blob/master/cores/esp32/esp32-hal-rgb-led.h
+#define RGB_BUILTIN_LED_COLOR_ORDER LED_COLOR_ORDER_RGB
 
 static const uint8_t TX = 43;
 static const uint8_t RX = 44;
@@ -29,10 +31,10 @@ static const uint8_t RX = 44;
 static const uint8_t SDA = 35;
 static const uint8_t SCL = 36;
 
-static const uint8_t SS    = 10;
-static const uint8_t MOSI  = 11;
-static const uint8_t MISO  = 13;
-static const uint8_t SCK   = 12;
+static const uint8_t SS = 10;
+static const uint8_t MOSI = 11;
+static const uint8_t MISO = 13;
+static const uint8_t SCK = 12;
 
 static const uint8_t A0 = 1;
 static const uint8_t A1 = 2;

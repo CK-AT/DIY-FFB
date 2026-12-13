@@ -8,22 +8,100 @@
 #include <USB.h>
 #include <USBCDC.h>
 #include <Preferences.h>
+// usb_persist_restart() / RESTART_BOOTLOADER; not pulled in by USBCDC.h.
+#include "esp32-hal-tinyusb.h"
+#include "esp_mac.h"
 
 #include "GripConfig.h"
 
 // USB identity (product name, VID/PID) is set at compile time via build flags
 // in platformio.ini and applied when we call USB.begin() in setup().
 //
-// Default: HID-only AND declared as a non-composite device, so games/SimHub
-// name the controller from the product string. Holding CAL_MODE_BUTTON_PIN at
-// boot instead brings up a CDC serial port (-> composite device) for
-// logging/calibration + 1200bps-touch flashing; that mode shows the HID
-// interface string as the name, which only matters while calibrating.
+// Composite HID + CDC on every boot (the core 2.x stall that forced HID-only
+// is fixed in 3.3.12). Constructing USBCDC is what enables the CDC interface,
+// so this global must exist before USB.begin(). The CDC port carries the
+// calibration commands + magnet readout and the 1200 bps touch for flashing.
+static USBCDC usb_cdc;
+
+#ifndef TUSB_DESC_STRING
+    #define TUSB_DESC_STRING 0x03
+#endif
+
+// Replaces the core's weak tud_descriptor_string_cb (esp32-hal-tinyusb.c);
+// same as the FFB firmware (ESP32/src/Main.cpp).
 //
-// The CDC instance is created ONLY in cal mode: USBCDC's constructor enables
-// the CDC interface, so a global instance would force composite every boot.
-static USBCDC *g_cdc = nullptr;
-static bool g_cal_mode = false;
+// A composite device (bDeviceClass 0xEF + IAD) is named per function from its
+// INTERFACE string, not iProduct, so the joystick would show as "TinyUSB HID".
+// The core's string table is static, so the whole callback is supplied:
+// indices 0..3 are the device-level strings, everything from 4 up is an
+// interface/configuration string and returns the product name -- for HID, and
+// for the CDC port in Device Manager. Index 3 reproduces the HAL's serial
+// (lowercase hex of the eFuse MAC) byte-for-byte: Windows keys the device
+// instance on it, so a different value would look like new hardware.
+extern "C" uint16_t const *tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
+    (void)langid;
+    static uint16_t desc[127];
+    static char serial[13];
+    const char *str;
+
+    if (index == 0) {
+        desc[0] = (TUSB_DESC_STRING << 8) | 4;
+        desc[1] = 0x0409;  // English (United States)
+        return desc;
+    }
+
+    switch (index) {
+        case 1:
+            str = USB.manufacturerName();
+            break;
+        case 2:
+            str = USB.productName();
+            break;
+        case 3:
+            if (serial[0] == '\0') {
+                static const char hex[] = "0123456789abcdef";
+                uint8_t mac[6] = {};
+                esp_efuse_mac_get_default(mac);
+                char *out = serial;
+                for (uint8_t i = 0; i < sizeof(mac); i++) {
+                    *out++ = hex[mac[i] >> 4];
+                    *out++ = hex[mac[i] & 0x0f];
+                }
+                *out = '\0';
+            }
+            str = serial;
+            break;
+        default:
+            str = USB.productName();
+            break;
+    }
+
+    if (str == nullptr || *str == '\0') return nullptr;
+
+    uint8_t chr_count = strlen(str);
+    if (chr_count > 126) chr_count = 126;
+    for (uint8_t i = 0; i < chr_count; i++) {
+        desc[1 + i] = (uint16_t)str[i];
+    }
+    desc[0] = (TUSB_DESC_STRING << 8) | (2 * chr_count + 2);
+    return desc;
+}
+
+// The core's built-in CDC reboot triggers are disabled (enableReboot(false)):
+// its DTR/RTS-sequence trigger fires on an ordinary port open/close. Only the
+// 1200 bps line-coding convention is reinstated -- that's what the SimHub
+// plugin's USB flasher and PlatformIO's upload use to enter the bootloader.
+static void on_cdc_line_coding(void *, esp_event_base_t, int32_t, void *event_data) {
+    auto *data = static_cast<arduino_usb_cdc_event_data_t *>(event_data);
+    if (data != nullptr && data->line_coding.bit_rate == 1200) {
+        usb_persist_restart(RESTART_BOOTLOADER);
+    }
+}
+
+// Serial output only while a host has the port open (USBCDC's bool tracks
+// DTR), so the HID loop never waits on an unread port.
+#define CDC_PRINTF(...) do { if (usb_cdc) usb_cdc.printf(__VA_ARGS__); } while (0)
+#define CDC_PRINTLN(s)  do { if (usb_cdc) usb_cdc.println(s); } while (0)
 
 // One axis (X) for now. To add more, enable the relevant axes here and extend
 // the read path. Hats / rudder / throttle stay disabled.
@@ -95,20 +173,19 @@ void report_magnet_status() {
     uint8_t status = read_as5600_reg8(0x0B);
     uint8_t agc = read_as5600_reg8(0x1A);
     uint16_t raw = read_as5600_angle();
-    if (g_cdc == nullptr) return;
     if (!(status & 0x20)) {
-        g_cdc->printf("AS5600: NO MAGNET detected (check wiring / magnet present) (raw=%u)\n", raw);
+        CDC_PRINTF("AS5600: NO MAGNET detected (check wiring / magnet present) (raw=%u)\n", raw);
     } else if (status & 0x08) {
-        g_cdc->printf("AS5600: magnet too STRONG - increase air gap (AGC=%u, raw=%u)\n", agc, raw);
+        CDC_PRINTF("AS5600: magnet too STRONG - increase air gap (AGC=%u, raw=%u)\n", agc, raw);
     } else if (status & 0x10) {
-        g_cdc->printf("AS5600: magnet too WEAK - reduce air gap (AGC=%u, raw=%u)\n", agc, raw);
+        CDC_PRINTF("AS5600: magnet too WEAK - reduce air gap (AGC=%u, raw=%u)\n", agc, raw);
     } else {
-        g_cdc->printf("AS5600: magnet OK (AGC=%u, raw=%u)\n", agc, raw);
+        CDC_PRINTF("AS5600: magnet OK (AGC=%u, raw=%u)\n", agc, raw);
     }
 }
 
 // Reset the axis auto-calibration: the observed range regrows from the next
-// sample (re-zeros the continuous frame too). Exposed as a cal-mode command.
+// sample (re-zeros the continuous frame too). Exposed as a serial command.
 void reset_calibration() {
     observed_min = INT32_MAX;
     observed_max = INT32_MIN;
@@ -132,7 +209,7 @@ void load_calibration() {
 // Save the current auto-calibrated range to NVS in boot-stable form.
 void save_calibration() {
     if (!have_sample || observed_max <= observed_min) {
-        if (g_cdc) g_cdc->println("no calibration to save (sweep the axis first)");
+        CDC_PRINTLN("no calibration to save (sweep the axis first)");
         return;
     }
     int32_t min_abs = ((observed_min % grip::ENCODER_COUNTS) + grip::ENCODER_COUNTS) % grip::ENCODER_COUNTS;
@@ -145,7 +222,7 @@ void save_calibration() {
     g_stored_min_abs = min_abs;
     g_stored_span = span;
     g_have_stored = true;
-    if (g_cdc) g_cdc->printf("calibration saved (min_abs=%d span=%d)\n", (int)min_abs, (int)span);
+    CDC_PRINTF("calibration saved (min_abs=%d span=%d)\n", (int)min_abs, (int)span);
 }
 
 // Erase stored calibration; next boot starts a fresh auto-calibration.
@@ -155,7 +232,7 @@ void clear_calibration() {
     prefs.clear();
     prefs.end();
     g_have_stored = false;
-    if (g_cdc) g_cdc->println("stored calibration cleared");
+    CDC_PRINTLN("stored calibration cleared");
 }
 
 uint16_t read_axis() {
@@ -238,33 +315,16 @@ void setup() {
     Wire.begin(grip::I2C_SDA_PIN, grip::I2C_SCL_PIN, grip::I2C_FREQ_HZ);
     load_calibration();  // applied to the live frame on the first good sample
 
-    // Cal mode: button held at boot. Sampled before joystick.begin() so the
-    // descriptor is decided once, here, for this enumeration.
-    g_cal_mode = (digitalRead(grip::CAL_MODE_BUTTON_PIN) == LOW);
-
     joystick.setXAxisRange(grip::HID_AXIS_MIN, grip::HID_AXIS_MAX);
     joystick.begin(false);  // registers the HID interface; report via sendState()
 
-    if (g_cal_mode) {
-        // Constructing USBCDC enables the CDC interface (-> composite device);
-        // keep the default IAD/composite device class so HID+CDC enumerate.
-        static USBCDC cdc;
-        g_cdc = &cdc;
-        g_cdc->begin();
-        if (g_have_stored) {
-            g_cdc->printf("using stored calibration (min_abs=%d span=%d)\n",
-                          (int)g_stored_min_abs, (int)g_stored_span);
-        }
-    } else {
-        // Single HID interface: declare a standard, non-composite device
-        // (bDeviceClass=0) so the OS names the controller from the product
-        // string instead of the HID interface string "TinyUSB HID". The core
-        // otherwise defaults to the IAD/composite class (0xEF), which forces
-        // interface-string naming even with one function.
-        USB.usbClass(0);
-        USB.usbSubClass(0);
-        USB.usbProtocol(0);
-    }
+    // Never block the HID loop on an unread port: drop output instead.
+    usb_cdc.setTxTimeoutMs(0);
+    // Order matters: disable the built-in reboot triggers and register the
+    // 1200 bps handler before begin() brings the interface up.
+    usb_cdc.enableReboot(false);
+    usb_cdc.onEvent(ARDUINO_USB_CDC_LINE_CODING_EVENT, on_cdc_line_coding);
+    usb_cdc.begin();
     USB.begin();  // finalizes the descriptor + applies the compile-time identity
 
     // Centre the axis before the first report.
@@ -300,25 +360,31 @@ void loop() {
 
     joystick.sendState();
 
-    // Cal mode only: serial commands + periodic magnet readout (CDC is up).
-    if (g_cal_mode && g_cdc != nullptr) {
-        while (g_cdc->available()) {
-            char c = g_cdc->read();
-            if (c == 'r') {
-                reset_calibration();
-                g_cdc->println("axis auto-calibration reset");
-            } else if (c == 's') {
-                save_calibration();
-            } else if (c == 'c') {
-                clear_calibration();
-            }
+    // Serial commands + periodic magnet readout, while a host has the port open.
+    static bool was_connected = false;
+    bool connected = usb_cdc;
+    if (connected && !was_connected && g_have_stored) {
+        CDC_PRINTF("using stored calibration (min_abs=%d span=%d)\n",
+                   (int)g_stored_min_abs, (int)g_stored_span);
+    }
+    was_connected = connected;
+
+    while (usb_cdc.available()) {
+        char c = usb_cdc.read();
+        if (c == 'r') {
+            reset_calibration();
+            CDC_PRINTLN("axis auto-calibration reset");
+        } else if (c == 's') {
+            save_calibration();
+        } else if (c == 'c') {
+            clear_calibration();
         }
-        if (grip::MAGNET_DEBUG) {
-            static uint32_t last_magnet_ms = 0;
-            if (now - last_magnet_ms >= grip::MAGNET_DEBUG_INTERVAL_MS) {
-                last_magnet_ms = now;
-                report_magnet_status();
-            }
+    }
+    if (grip::MAGNET_DEBUG && connected) {
+        static uint32_t last_magnet_ms = 0;
+        if (now - last_magnet_ms >= grip::MAGNET_DEBUG_INTERVAL_MS) {
+            last_magnet_ms = now;
+            report_magnet_status();
         }
     }
 }

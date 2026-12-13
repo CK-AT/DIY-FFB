@@ -24,7 +24,7 @@ HID output to that span, so sweep the grip end-to-end once after power-up. The
 raw angle is **unwrapped** first, so the travel may cross the encoder's 0/4095
 seam (consecutive samples that jump more than half-scale are treated as a wrap).
 
-If a calibration has been **saved to NVS** (cal-mode `s`), it takes over on boot
+If a calibration has been **saved to NVS** (serial command `s`), it takes over on boot
 as a **fixed** range — auto-calibration no longer grows it, and over-travel
 saturates at the ends. Clear it (`c`) to return to live auto-calibration.
 
@@ -33,40 +33,54 @@ A **virtual button** is reported after the physical ones (at HID index
 travel drops below 73 % (a 2 % hysteresis band, so it doesn't chatter near the
 threshold). Threshold and hysteresis are in `GripConfig.h`.
 
-## Cal mode (logging / calibration / flashing)
+## USB serial port (logging / calibration)
 
-By default the device is **HID-only** so games/SimHub show the product name.
-Hold `CAL_MODE_BUTTON_PIN` (default = first button) **at boot** to enter **cal
-mode**, which adds a USB CDC serial port. This is decided once per boot. In cal
-mode you get:
+The grip enumerates as a composite **HID + CDC** device on every boot: the
+joystick plus a USB serial port. Both show the product name
+(`DIY-FFB-Grip-MD500-Collective`) — a custom string-descriptor callback names
+every interface after the product, so the joystick doesn't appear as
+`TinyUSB HID`. Open the port in a serial monitor (115200) for:
 
 - **Magnet air-gap readout** (when `MAGNET_DEBUG`): every 500 ms it prints
-  `magnet OK` / `too WEAK` / `too STRONG` / `NO MAGNET` + AGC. Open the serial
-  monitor (115200) and adjust the gap until OK with AGC mid-range.
-- **Commands** (over the CDC serial):
+  `magnet OK` / `too WEAK` / `too STRONG` / `NO MAGNET` + AGC. Adjust the gap
+  until OK with AGC mid-range. Output only flows while a monitor has the port
+  open, so the HID loop never waits on it.
+- **Commands:**
   - `s` — save the current axis calibration to NVS (persists across reboots).
   - `r` — reset the live auto-calibration range (regrows from the next sweep).
   - `c` — erase the stored calibration; next boot auto-calibrates fresh.
-- **Button-free flashing:** the CDC port makes `1200bps-touch` work, so uploads
-  enter the bootloader automatically.
-
-Trade-off: in cal mode the device is a HID+CDC composite, so the controller
-name shows as the HID interface string (`TinyUSB HID`) rather than the product
-name — that only matters while calibrating, not while gaming.
 
 ## Build & flash
 
 ```sh
-pio run -e grip-s3-mini            # build
-pio run -e grip-s3-mini -t upload  # flash (hold the cal-mode button at boot)
+pio run -e grip-s3-mini            # build -> ../OTA/firmware_grip-s3-mini.ffbota
+pio run -e grip-s3-mini -t upload  # flash from PlatformIO
 ```
 
-To flash: **boot in cal mode** (hold the cal-mode button) so the CDC port
-appears, then upload — `1200bps-touch` resets into the bootloader, no BOOT
-button. (Normal HID-only boots have no serial port, so flash from cal mode.)
+Opening the serial port at 1200 baud reboots the grip into the ESP32-S3
+bootloader, so no button is needed either way:
+
+- **SimHub plugin:** System → OTA → **USB Flash...**, pick the `Grip` device
+  and *Local .ffbota* → `OTA/firmware_grip-s3-mini.ffbota`. *Update* keeps the
+  stored calibration (NVS); *Factory reset* erases it.
+- **PlatformIO:** `-t upload` uses the same 1200 bps touch. Follow it with a
+  plain `pio run`: the `.ffbota` is only written by a normal build.
+
+Each successful build bumps the patch number in [`version`](version) (shared
+scripts in `../ESP32/scripts/`). The package is **not** added to
+`OTA/update_info.json` — that file is read by the FFB boards for WiFi OTA, and
+the grip has no OTA.
+
+**First flash from older firmware** (core 2.0.17, HID-only normal boot): that
+firmware only has a serial port in its old cal mode, so hold the first grip
+button while plugging in, then flash. Afterwards the port is always there.
 
 ## Notes
 
+- Built on arduino-esp32 **3.3.12** (pioarduino platform, same as the FFB
+  firmware): 3.3.8+ fixed the composite HID + CDC stall
+  ([arduino-esp32#10307](https://github.com/espressif/arduino-esp32/issues/10307))
+  that kept older builds HID-only.
 - USB descriptor is **compile-time** (build flags in `platformio.ini`), applied
   when `setup()` calls `USB.begin()`. `VID 0x303b / PID 0x8230`, product
   `DIY-FFB-Grip-MD500-Collective`, following the FFB firmware's PID scheme

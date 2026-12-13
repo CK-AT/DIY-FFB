@@ -201,9 +201,8 @@ namespace DiyFfb
             }
 
             string board = useLocal ? localPackage.Board : published.Board;
-            if (!string.IsNullOrWhiteSpace(reportedBoard)
-                && !string.Equals(board, reportedBoard, StringComparison.OrdinalIgnoreCase)
-                && !Confirm($"This firmware is for {board}, but the connected devices report {reportedBoard}.\n\nFlash it anyway?"))
+            string mismatch = BoardMismatch(port, board);
+            if (mismatch != null && !Confirm(mismatch + "\n\nFlash it anyway?"))
             {
                 return;
             }
@@ -253,6 +252,32 @@ namespace DiyFfb
                 SetBusy(false);
                 RefreshDevices();
             }
+        }
+
+        /// <summary>
+        /// Why <paramref name="board"/> looks wrong for <paramref name="port"/>, or
+        /// null. The grip is its own firmware (GripController, board name contains
+        /// "Grip"); FFB boards are checked against what the connected devices report.
+        /// </summary>
+        private string BoardMismatch(UsbPort port, string board)
+        {
+            bool gripFirmware = board.IndexOf("Grip", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (port.Role == UsbPortRole.Grip)
+            {
+                return gripFirmware ? null : $"{port.Label} is a grip, but this firmware is for {board}.";
+            }
+            if (gripFirmware)
+            {
+                return port.Role == UsbPortRole.Gateway || port.Role == UsbPortRole.Axis
+                    ? $"{port.Label} is an FFB board, but this is grip firmware ({board})."
+                    : $"This is grip firmware ({board}); make sure {port.Label} is the grip.";
+            }
+            if (!string.IsNullOrWhiteSpace(reportedBoard)
+                && !string.Equals(board, reportedBoard, StringComparison.OrdinalIgnoreCase))
+            {
+                return $"This firmware is for {board}, but the connected devices report {reportedBoard}.";
+            }
+            return null;
         }
 
         private FirmwarePackage DownloadPublished(PublishedFirmware published)

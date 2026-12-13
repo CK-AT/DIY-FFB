@@ -38,6 +38,10 @@ def _load_board_versions(json_path: Path) -> dict[int, str]:
 
 
 def _resolve_board_name(env, project_dir: Path) -> str:
+    # Projects without PCB_VERSION (e.g. GripController) name themselves.
+    explicit = env.GetProjectOption("custom_ota_board", "").strip()
+    if explicit:
+        return explicit
     pcb_map = _load_board_versions(project_dir / "board_versions.json")
     defines = env.get("CPPDEFINES") or []
     pcb_version = None
@@ -118,6 +122,12 @@ def _write_ffbota(source, target, env):
             archive.write(factory_path, "firmware.factory.bin")
 
     print(f"[ffbota] wrote {output_path}")
+
+    # update_info.json is what the FFB boards pull during WiFi OTA; a device
+    # without OTA (custom_ota_publish = no) only gets the package.
+    if env.GetProjectOption("custom_ota_publish", "yes").strip().lower() in ("no", "false", "0"):
+        print("[ffbota] not published to update_info.json (custom_ota_publish = no)")
+        return
 
     bin_path.write_bytes(firmware_path.read_bytes())
     print(f"[ffbota] wrote {bin_path}")
