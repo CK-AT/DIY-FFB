@@ -18,6 +18,15 @@ constexpr uint32_t kDebounceMaxMs = 1000;
 constexpr uint32_t kAs5600MaxStepMax = kAs5600Counts / 2 - 1;
 constexpr int32_t kStoredSpanMax = 1 << 24;
 constexpr float kDeadzoneSumMax = 0.9f;
+// Shift chains. Lower bound: the S3's SPI clock divider bottoms out near
+// 78 kHz (80 MHz / 16 / 64). Upper bound: 8x GripReader's proven 500 kHz; MISO
+// goes through the GPIO matrix (HSPI has no IO_MUX pins) and, more to the
+// point, over a grip cable, so faster buys nothing for a 4 ms tick.
+constexpr uint32_t kSpiFreqMin = 100000;
+constexpr uint32_t kSpiFreqMax = 4000000;
+constexpr uint32_t kSpiModeMax = 3;
+// 50 polls = 200 ms at the 4 ms tick; the counters are uint8_t.
+constexpr uint32_t kShiftDebouncePollsMax = 50;
 
 bool fail(ValidationResult &r, Error error, const char *reason, const char *field_fmt, ...) {
     r.error = error;
@@ -145,13 +154,6 @@ bool validate(const Config &cfg, const BoardPolicy &board, ValidationResult &r) 
         if (l.count > l.max) return fail(r, Error::TOO_MANY, "more elements than the firmware supports", "%s", l.name);
     }
 
-    // ---- Not implemented yet -------------------------------------------------
-    // Before any pin checks, so the reason is the useful one.
-    if (cfg.shift_chain_count > 0) {
-        return fail(r, Error::NOT_SUPPORTED, "shift-register chains are not supported by this firmware yet",
-                    "shift_chains[0]");
-    }
-
     // ---- Element ids: non-zero and unique across all referenceable lists ------
     // find_element returns the FIRST match, so an id is unique iff the lookup
     // lands on the element itself.
@@ -161,6 +163,14 @@ bool validate(const Config &cfg, const BoardPolicy &board, ValidationResult &r) 
         ElementLookup el = find_element(cfg, id);
         if (el.kind != ElementKind::DIGITAL_PIN || el.index != i) {
             return fail(r, Error::DUPLICATE_ID, "id used by another element", "digital_pins[%u].id", (unsigned)i);
+        }
+    }
+    for (size_t i = 0; i < cfg.shift_chain_count; i++) {
+        uint32_t id = cfg.shift_chains[i].id;
+        if (id == 0) return fail(r, Error::OUT_OF_RANGE, "id must be >= 1", "shift_chains[%u].id", (unsigned)i);
+        ElementLookup el = find_element(cfg, id);
+        if (el.kind != ElementKind::SHIFT_CHAIN || el.index != i) {
+            return fail(r, Error::DUPLICATE_ID, "id used by another element", "shift_chains[%u].id", (unsigned)i);
         }
     }
     for (size_t i = 0; i < cfg.as5600_count; i++) {
@@ -206,6 +216,34 @@ bool validate(const Config &cfg, const BoardPolicy &board, ValidationResult &r) 
         if (p.pull > PULL_DOWN) return fail(r, Error::OUT_OF_RANGE, "unknown pull", "digital_pins[%u].pull", (unsigned)i);
         if (p.debounce_ms > kDebounceMaxMs) {
             return fail(r, Error::OUT_OF_RANGE, "debounce_ms must be 0..1000", "digital_pins[%u].debounce_ms", (unsigned)i);
+        }
+    }
+
+    // ---- Shift-register chains ---------------------------------------------------
+    // Each chain gets its own SPI controller (kMaxShiftChains = controllers), so
+    // the only shared resource is pins: all three are exclusive. `bytes` is
+    // checked here, before any ChannelRef is resolved against it.
+    for (size_t i = 0; i < cfg.shift_chain_count; i++) {
+        const ShiftChainCfg &c = cfg.shift_chains[i];
+        Error e = pins.claim(c.sck);
+        if (e != Error::OK) return fail(r, e, pin_reason(e), "shift_chains[%u].sck", (unsigned)i);
+        e = pins.claim(c.miso);
+        if (e != Error::OK) return fail(r, e, pin_reason(e), "shift_chains[%u].miso", (unsigned)i);
+        e = pins.claim(c.cs);
+        if (e != Error::OK) return fail(r, e, pin_reason(e), "shift_chains[%u].cs", (unsigned)i);
+        if (c.bytes < 1 || c.bytes > kShiftChainMaxBytes) {
+            return fail(r, Error::OUT_OF_RANGE, "bytes must be 1..4", "shift_chains[%u].bytes", (unsigned)i);
+        }
+        if (c.freq_hz != 0 && (c.freq_hz < kSpiFreqMin || c.freq_hz > kSpiFreqMax)) {
+            return fail(r, Error::OUT_OF_RANGE, "freq_hz must be 0 (500 kHz) or 100000..4000000",
+                        "shift_chains[%u].freq_hz", (unsigned)i);
+        }
+        if (c.spi_mode > kSpiModeMax) {
+            return fail(r, Error::OUT_OF_RANGE, "spi_mode must be 0..3", "shift_chains[%u].spi_mode", (unsigned)i);
+        }
+        if (c.debounce_polls > kShiftDebouncePollsMax) {
+            return fail(r, Error::OUT_OF_RANGE, "debounce_polls must be 0 (3) .. 50", "shift_chains[%u].debounce_polls",
+                        (unsigned)i);
         }
     }
 

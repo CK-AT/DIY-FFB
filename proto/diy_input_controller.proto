@@ -70,19 +70,24 @@ message InputControllerAs5600 {
   uint32 max_step = 4;          // largest plausible change per 4 ms tick (1..2047); larger = glitch, ignored
 }
 
-// 74HC165-style shift-register chain (Plan 30 phase 2). Defined now so field
-// numbers are stable; phase-1 firmware rejects any config that contains one.
+// 74HC165-style shift-register chain read over SPI (Plan 30 §3.1): a port of
+// the FFB firmware's GripReader (the Warthog grip on PCB 13). Per read: CS LOW,
+// 5 us settle, `bytes` bytes clocked in MSB first, CS HIGH. Each chain gets one
+// of the S3's two SPI controllers, so at most 2 (InputControllerLimits).
+// Phase-1 firmware (limits.max_shift_chains = 0) rejects it as NOT_SUPPORTED.
+// GripReader / Warthog values: freq_hz 0, spi_mode 0, debounce_polls 0,
+// active_low true, disconnect_on_all_zero true.
 message InputControllerShiftRegChain {
   uint32 id = 1;
   uint32 sck = 2;
   uint32 miso = 3;
-  uint32 cs = 4;
+  uint32 cs = 4;                    // GPIO output, LOW while reading (the Warthog: 74HC165 clock enable)
   uint32 bytes = 5;                 // 1..4; channel n = bit (7 - n%8) of byte n/8 (MSB of byte 0 first)
-  uint32 freq_hz = 6;               // default 500 kHz
-  uint32 spi_mode = 7;              // default 0
-  uint32 debounce_polls = 8;        // default 3
-  bool active_low = 9;
-  bool disconnect_on_all_zero = 10; // all-zero read = unplugged, release everything
+  uint32 freq_hz = 6;               // 0 = 500 kHz, else 100 kHz .. 4 MHz
+  uint32 spi_mode = 7;              // 0..3
+  uint32 debounce_polls = 8;        // a bit changes after this many consecutive differing reads (one per 4 ms tick); 0 = 3, max 50
+  bool active_low = 9;              // pressed = 0 on the wire
+  bool disconnect_on_all_zero = 10; // all bus bytes 0x00 = unplugged: release everything (judged before active_low)
 }
 
 // Reference to one digital channel: an element id plus the bit within it
@@ -174,7 +179,7 @@ message InputControllerLimits {
   uint32 max_i2c_buses = 1;
   uint32 max_digital_pins = 2;
   uint32 max_as5600 = 3;
-  uint32 max_shift_chains = 4;      // 0 until phase 2
+  uint32 max_shift_chains = 4;      // 2 (one per SPI controller); 0 in phase-1 firmware
   uint32 max_axis_procs = 5;
   uint32 max_threshold_buttons = 6;
   uint32 max_button_maps = 7;
@@ -255,7 +260,7 @@ message InputControllerState {
   uint32 uptime_ms = 1;
   uint32 digital_raw = 2;           // DigitalPin levels before debounce (pressed = 1)
   uint32 digital_stable = 3;        // after debounce
-  repeated uint32 shift_chain_bits = 4;  // phase 2
+  repeated uint32 shift_chain_bits = 4;  // per shift_chains[i]: debounced, pressed = 1; bit n = channel n
   repeated InputControllerAs5600State as5600 = 5;
   repeated InputControllerAxisProcState axis_procs = 6;
   uint32 threshold_buttons = 7;     // bit i = threshold_buttons[i] is on
@@ -263,6 +268,8 @@ message InputControllerState {
   repeated int32 hats = 9;          // degrees 0..315, -1 = centred
   repeated uint32 axes = 10;        // 0..65535, X Y Z Rx Ry Rz Rudder Throttle
   uint32 tick_overruns = 11;        // ticks that took longer than the 4 ms period
+  repeated uint32 shift_chain_raw = 12;  // per shift_chains[i]: last read as clocked in (wire levels, before
+                                         // active_low / disconnect / debounce); bit n = channel n. 0 = unplugged
 }
 
 enum InputControllerCommandType {

@@ -32,4 +32,25 @@ static constexpr uint32_t kMd500ButtonIdFirst = 1;  // 1..4
 static constexpr uint32_t kMd500As5600Id = 10;
 static constexpr uint32_t kMd500AxisId = 20;
 
+// Example (Plan 30 §11), NOT a first-boot default: the Thrustmaster Warthog
+// grip on a dedicated S3-Zero, with the PCB-13 GripReader settings:
+//   ShiftRegChain, 3 x 74HC165 = 24 bits, HSPI, 500 kHz, MODE0, active low,
+//     3-poll debounce, all-zero read = grip unplugged
+//     CS GPIO 4 / SCK GPIO 5 / MISO GPIO 6 (PCB 13: CS 8 / SCK 9 / MISO 10,
+//     which are the MD500's button pins)
+//   bit n -> button n (0..23). PCB 13 puts them at 24 + n only because its
+//     buttons 0..23 belong to the FFB functions; here they start at 0, inside
+//     the 32 buttons WinMM games see.
+// No hats yet: which bits form the Warthog's hats isn't documented anywhere
+// in the repo (Plan 30 §12); read them from the live view, then replace those
+// button maps with HatMaps.
+// Identity DIY-FFB-Grip-Warthog / 0x8231, so it never shares the MD500's PID.
+void warthog_grip(InputControllerConfig &out);
+
+static constexpr uint32_t kWarthogChainId = 1;
+static constexpr uint32_t kWarthogCs = 4;
+static constexpr uint32_t kWarthogSck = 5;
+static constexpr uint32_t kWarthogMiso = 6;
+static constexpr uint32_t kWarthogBytes = 3;
+
 }  // namespace defaults

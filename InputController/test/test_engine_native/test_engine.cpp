@@ -208,10 +208,291 @@ void test_hat_rules() {
     expect_error(cfg, Error::CONFLICT, "hat_maps[1].output_hat");
 }
 
-void test_shift_chain_not_supported_yet() {
-    cfg.shift_chain_count = 1;
-    cfg.shift_chains[0] = {30, 12, 13, 14, 3, 500000, 0, 3, true, true};
-    expect_error(cfg, Error::NOT_SUPPORTED, "shift_chains[0]");
+// ---- Shift-register chains --------------------------------------------------------
+
+namespace {
+
+// The GripReader / Warthog settings, 3 bytes, on GPIO 12/13/14, bits 0..23 ->
+// buttons 8..31 (clear of base_config's buttons 0, 1 and threshold 4).
+void add_chain(Config &c, uint32_t bytes = 3) {
+    c.shift_chain_count = 1;
+    c.shift_chains[0] = {30, 12, 13, 14, bytes, 500000, 0, 3, true, true};
+    for (uint32_t bit = 0; bit < bytes * 8; bit++) {
+        c.button_maps[c.button_map_count++] = {{true, 30, bit}, 8 + bit, false};
+    }
+}
+
+// Ticks with the given wire bytes on host 0.
+void tick_with(FakeHal &hal, const uint8_t *wire, int n = 1) {
+    memcpy(hal.chain[0], wire, 4);
+    for (int i = 0; i < n; i++) {
+        engine.tick();
+        hal.now_ms += 4;
+    }
+}
+
+}  // namespace
+
+void test_shift_chain_rules() {
+    add_chain(cfg);
+    ValidationResult r;
+    TEST_ASSERT_TRUE_MESSAGE(validate(cfg, kAllPins, r), r.reason);
+
+    // Defaults by 0 are valid (proto3 has no field defaults).
+    cfg.shift_chains[0].freq_hz = 0;
+    cfg.shift_chains[0].debounce_polls = 0;
+    TEST_ASSERT_TRUE(validate(cfg, kAllPins, r));
+
+    base_config(cfg);
+    add_chain(cfg);
+    cfg.shift_chains[0].id = 0;
+    expect_error(cfg, Error::OUT_OF_RANGE, "shift_chains[0].id");
+    cfg.shift_chains[0].id = 10;  // the AS5600's
+    expect_error(cfg, Error::DUPLICATE_ID, "as5600[0].id");
+    cfg.shift_chains[0].id = 1;  // a digital pin's
+    expect_error(cfg, Error::DUPLICATE_ID, "shift_chains[0].id");
+    cfg.shift_chains[0].id = 30;
+
+    // Pins: exclusive against every other element, I2C included, and each other.
+    cfg.shift_chains[0].sck = 8;
+    expect_error(cfg, Error::PIN_IN_USE, "shift_chains[0].sck");
+    cfg.shift_chains[0].sck = 12;
+    cfg.shift_chains[0].miso = 1;  // I2C SDA
+    expect_error(cfg, Error::PIN_IN_USE, "shift_chains[0].miso");
+    cfg.shift_chains[0].miso = 12;  // = sck
+    expect_error(cfg, Error::PIN_IN_USE, "shift_chains[0].miso");
+    cfg.shift_chains[0].miso = 13;
+    cfg.shift_chains[0].cs = 2;  // I2C SCL
+    expect_error(cfg, Error::PIN_IN_USE, "shift_chains[0].cs");
+    cfg.shift_chains[0].cs = 64;
+    expect_error(cfg, Error::PIN_NOT_ALLOWED, "shift_chains[0].cs");
+    cfg.shift_chains[0].cs = 14;
+    ValidationResult rp;
+    const BoardPolicy no14{~((uint64_t)1 << 14)};
+    TEST_ASSERT_FALSE(validate(cfg, no14, rp));
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)Error::PIN_NOT_ALLOWED, (uint32_t)rp.error);
+    TEST_ASSERT_EQUAL_STRING("shift_chains[0].cs", rp.field);
+
+    // Ranges.
+    cfg.shift_chains[0].bytes = 0;
+    expect_error(cfg, Error::OUT_OF_RANGE, "shift_chains[0].bytes");
+    cfg.shift_chains[0].bytes = 5;
+    expect_error(cfg, Error::OUT_OF_RANGE, "shift_chains[0].bytes");
+    cfg.shift_chains[0].bytes = 3;
+    cfg.shift_chains[0].freq_hz = 99999;
+    expect_error(cfg, Error::OUT_OF_RANGE, "shift_chains[0].freq_hz");
+    cfg.shift_chains[0].freq_hz = 4000001;
+    expect_error(cfg, Error::OUT_OF_RANGE, "shift_chains[0].freq_hz");
+    cfg.shift_chains[0].freq_hz = 4000000;
+    TEST_ASSERT_TRUE(validate(cfg, kAllPins, r));
+    cfg.shift_chains[0].spi_mode = 4;
+    expect_error(cfg, Error::OUT_OF_RANGE, "shift_chains[0].spi_mode");
+    cfg.shift_chains[0].spi_mode = 3;
+    cfg.shift_chains[0].debounce_polls = 51;
+    expect_error(cfg, Error::OUT_OF_RANGE, "shift_chains[0].debounce_polls");
+    cfg.shift_chains[0].debounce_polls = 50;
+    TEST_ASSERT_TRUE(validate(cfg, kAllPins, r));
+
+    // Channel references: bit must exist in the chain (3 bytes = bits 0..23).
+    size_t last = cfg.button_map_count - 1;
+    TEST_ASSERT_EQUAL_UINT32(23, cfg.button_maps[last].source.bit);
+    cfg.button_maps[last].source.bit = 24;
+    expect_error(cfg, Error::BAD_REFERENCE, "button_maps[25].source.bit");
+    cfg.shift_chains[0].bytes = 4;  // now bit 24 exists
+    TEST_ASSERT_TRUE(validate(cfg, kAllPins, r));
+    cfg.hat_map_count = 1;
+    cfg.hat_maps[0] = {{true, 30, 31}, {true, 30, 32}, {false, 0, 0}, {false, 0, 0}, 0};
+    expect_error(cfg, Error::BAD_REFERENCE, "hat_maps[0].right.bit");
+    cfg.hat_maps[0].right.bit = 0;
+    TEST_ASSERT_TRUE(validate(cfg, kAllPins, r));
+    // An AxisProc can't take a digital source.
+    cfg.axis_procs[0].source = 30;
+    expect_error(cfg, Error::BAD_REFERENCE, "axis_procs[0].source");
+    cfg.axis_procs[0].source = 10;
+
+    // Two chains (one per SPI controller) are fine, a third is not.
+    cfg.shift_chain_count = 2;
+    cfg.shift_chains[1] = {31, 15, 16, 17, 1, 0, 0, 0, true, true};
+    TEST_ASSERT_TRUE_MESSAGE(validate(cfg, kAllPins, r), r.reason);
+    cfg.shift_chains[1].cs = 14;  // chain 0's CS
+    expect_error(cfg, Error::PIN_IN_USE, "shift_chains[1].cs");
+    cfg.shift_chains[1].cs = 17;
+    cfg.shift_chains[1].id = 30;
+    expect_error(cfg, Error::DUPLICATE_ID, "shift_chains[1].id");
+    cfg.shift_chains[1].id = 31;
+    cfg.shift_chain_count = 3;
+    expect_error(cfg, Error::TOO_MANY, "shift_chains");
+}
+
+void test_shift_chain_mask_bit_order() {
+    // Channel n = bit (7 - n % 8) of byte n / 8: MSB of byte 0 is channel 0.
+    const uint8_t b[4] = {0x80, 0x01, 0x40, 0x00};
+    TEST_ASSERT_EQUAL_HEX32((1u << 0) | (1u << 15) | (1u << 17), shift_chain_mask(b, 3));
+    const uint8_t all[4] = {0xFF, 0xFF, 0xFF, 0xFF};
+    TEST_ASSERT_EQUAL_HEX32(0x000000FF, shift_chain_mask(all, 1));
+    TEST_ASSERT_EQUAL_HEX32(0xFFFFFFFF, shift_chain_mask(all, 4));
+}
+
+void test_shift_chain_hal_and_lifecycle() {
+    add_chain(cfg);
+    cfg.shift_chain_count = 2;
+    cfg.shift_chains[1] = {31, 15, 16, 17, 2, 0, 2, 0, true, true};
+    ValidationResult r;
+    TEST_ASSERT_TRUE_MESSAGE(validate(cfg, kAllPins, r), r.reason);
+    FakeHal hal;
+    engine.begin(cfg, hal);
+    // Chain i on SPI controller i, pins as configured.
+    TEST_ASSERT_TRUE(hal.spi_up[0] && hal.spi_up[1]);
+    TEST_ASSERT_EQUAL_UINT8(12, hal.spi_sck[0]);
+    TEST_ASSERT_EQUAL_UINT8(13, hal.spi_miso[0]);
+    TEST_ASSERT_EQUAL_UINT8(14, hal.spi_cs[0]);
+    TEST_ASSERT_EQUAL_UINT8(17, hal.spi_cs[1]);
+    engine.tick();
+    // GripReader's transaction: 500 kHz, MODE0, 5 us settle, one byte per register.
+    TEST_ASSERT_EQUAL_INT(2, hal.spi_reads);  // one read per chain per tick
+    TEST_ASSERT_EQUAL_UINT32(500000, hal.last_freq[0]);
+    TEST_ASSERT_EQUAL_UINT8(0, hal.last_mode[0]);
+    TEST_ASSERT_EQUAL_UINT32(5, hal.last_settle_us[0]);
+    TEST_ASSERT_EQUAL_UINT8(14, hal.last_read_cs[0]);
+    TEST_ASSERT_EQUAL(3, hal.last_len[0]);
+    // freq_hz 0 = 500 kHz; the mode is passed through.
+    TEST_ASSERT_EQUAL_UINT32(500000, hal.last_freq[1]);
+    TEST_ASSERT_EQUAL_UINT8(2, hal.last_mode[1]);
+    TEST_ASSERT_EQUAL(2, hal.last_len[1]);
+
+    // A new config without chains stops both controllers and frees the pins.
+    base_config(cfg);
+    engine.begin(cfg, hal);
+    TEST_ASSERT_FALSE(hal.spi_up[0] || hal.spi_up[1]);
+    TEST_ASSERT_FALSE(hal.configured[12] || hal.configured[13] || hal.configured[14] || hal.configured[17]);
+    engine.end();
+}
+
+void test_shift_chain_active_low_and_bit_order() {
+    add_chain(cfg);
+    FakeHal hal;
+    engine.begin(cfg, hal);
+    const Outputs &o = engine.outputs();
+    // Active low: 0 on the wire = pressed. Channel 0 (MSB of byte 0), channel 9
+    // (bit 6 of byte 1) and channel 23 (LSB of byte 2).
+    const uint8_t wire[4] = {0x7F, 0xBF, 0xFE, 0x00};
+    tick_with(hal, wire, 3);
+    for (uint32_t ch = 0; ch < 24; ch++) {
+        bool expect = (ch == 0 || ch == 9 || ch == 23);
+        TEST_ASSERT_EQUAL_MESSAGE(expect, o.button(8 + ch), "channel");
+    }
+    TEST_ASSERT_EQUAL_HEX32((1u << 0) | (1u << 9) | (1u << 23),
+                            shift_chain_mask(engine.shift_chain_state(0).stable, 3));
+    TEST_ASSERT_EQUAL_HEX32(0x00FFFFFF & ~((1u << 0) | (1u << 9) | (1u << 23)),
+                            shift_chain_mask(engine.shift_chain_state(0).bus, 3));
+
+    // Active high: the same wire bytes now mean "everything else pressed".
+    base_config(cfg);
+    add_chain(cfg);
+    cfg.shift_chains[0].active_low = false;
+    engine.begin(cfg, hal);
+    const uint8_t one[4] = {0x80, 0x00, 0x01, 0x00};
+    tick_with(hal, one, 3);
+    for (uint32_t ch = 0; ch < 24; ch++) {
+        TEST_ASSERT_EQUAL_MESSAGE(ch == 0 || ch == 23, o.button(8 + ch), "active high channel");
+    }
+    engine.end();
+}
+
+void test_shift_chain_debounce_three_polls() {
+    add_chain(cfg);
+    FakeHal hal;
+    engine.begin(cfg, hal);
+    const Outputs &o = engine.outputs();
+    const uint8_t idle[4] = {0xFF, 0xFF, 0xFF, 0};
+    const uint8_t press0[4] = {0x7F, 0xFF, 0xFF, 0};
+    tick_with(hal, idle, 3);
+    tick_with(hal, press0, 2);
+    TEST_ASSERT_FALSE(o.button(8));  // 2 differing reads: not yet
+    tick_with(hal, idle);            // one agreeing read restarts the count
+    tick_with(hal, press0, 2);
+    TEST_ASSERT_FALSE(o.button(8));
+    tick_with(hal, press0);
+    TEST_ASSERT_TRUE(o.button(8));  // 3rd consecutive
+    tick_with(hal, idle, 2);
+    TEST_ASSERT_TRUE(o.button(8));
+    tick_with(hal, idle);
+    TEST_ASSERT_FALSE(o.button(8));
+
+    // debounce_polls 0 = 3; 1 = follow every read.
+    base_config(cfg);
+    add_chain(cfg);
+    cfg.shift_chains[0].debounce_polls = 1;
+    engine.begin(cfg, hal);
+    tick_with(hal, press0);
+    TEST_ASSERT_TRUE(o.button(8));
+    tick_with(hal, idle);
+    TEST_ASSERT_FALSE(o.button(8));
+    cfg.shift_chains[0].debounce_polls = 0;
+    engine.begin(cfg, hal);
+    tick_with(hal, press0, 2);
+    TEST_ASSERT_FALSE(o.button(8));
+    tick_with(hal, press0);
+    TEST_ASSERT_TRUE(o.button(8));
+    engine.end();
+}
+
+void test_shift_chain_all_zero_disconnect() {
+    add_chain(cfg);
+    FakeHal hal;
+    engine.begin(cfg, hal);
+    const Outputs &o = engine.outputs();
+    const uint8_t some[4] = {0x0F, 0xF0, 0x55, 0};
+    const uint8_t unplugged[4] = {0, 0, 0, 0};
+    tick_with(hal, some, 3);
+    TEST_ASSERT_TRUE(o.button(8) && o.button(8 + 12) && o.button(8 + 16));
+    // All-zero read (MISO floating low) = unplugged: everything released, after
+    // the same 3-poll debounce as GripReader -- not "everything pressed".
+    tick_with(hal, unplugged, 2);
+    TEST_ASSERT_TRUE(o.button(8));
+    tick_with(hal, unplugged);
+    for (uint32_t ch = 0; ch < 24; ch++) TEST_ASSERT_FALSE(o.button(8 + ch));
+    tick_with(hal, unplugged, 50);
+    for (uint32_t ch = 0; ch < 24; ch++) TEST_ASSERT_FALSE(o.button(8 + ch));
+    TEST_ASSERT_EQUAL_HEX32(0, shift_chain_mask(engine.shift_chain_state(0).bus, 3));
+
+    // Only ALL bytes zero count: one non-zero byte is a real read.
+    const uint8_t partial[4] = {0x00, 0x00, 0x01, 0};
+    tick_with(hal, partial, 3);
+    TEST_ASSERT_TRUE(o.button(8) && o.button(8 + 22));
+    TEST_ASSERT_FALSE(o.button(8 + 23));
+
+    // Without the rule an all-zero read is taken literally.
+    base_config(cfg);
+    add_chain(cfg);
+    cfg.shift_chains[0].disconnect_on_all_zero = false;
+    engine.begin(cfg, hal);
+    tick_with(hal, unplugged, 3);
+    for (uint32_t ch = 0; ch < 24; ch++) TEST_ASSERT_TRUE(o.button(8 + ch));
+    engine.end();
+}
+
+void test_shift_chain_drives_hat_and_buttons_or() {
+    add_chain(cfg, 1);
+    // Channels 0..3 as a hat, channel 4 also ORed onto pin 8's button 0.
+    cfg.hat_map_count = 1;
+    cfg.hat_maps[0] = {{true, 30, 0}, {true, 30, 1}, {true, 30, 2}, {true, 30, 3}, 0};
+    cfg.button_maps[cfg.button_map_count++] = {{true, 30, 4}, 0, false};
+    ValidationResult r;
+    TEST_ASSERT_TRUE_MESSAGE(validate(cfg, kAllPins, r), r.reason);
+    FakeHal hal;
+    engine.begin(cfg, hal);
+    const Outputs &o = engine.outputs();
+    const uint8_t up_right_b4[4] = {(uint8_t)~0xC8, 0, 0, 0};  // channels 0, 1, 4 pressed
+    tick_with(hal, up_right_b4, 3);
+    TEST_ASSERT_EQUAL_INT16(45, o.hats[0]);
+    TEST_ASSERT_TRUE(o.button(0));  // via the chain; pin 8 is released
+    TEST_ASSERT_FALSE(engine.digital_stable_mask() & 1);
+    const uint8_t idle[4] = {0xFF, 0, 0, 0};
+    tick_with(hal, idle, 3);
+    TEST_ASSERT_EQUAL_INT16(kHatCentered, o.hats[0]);
+    TEST_ASSERT_FALSE(o.button(0));
+    engine.end();
 }
 
 // ---- Processing ------------------------------------------------------------------
@@ -452,7 +733,13 @@ int main(int, char **) {
     RUN_TEST(test_axis_rules);
     RUN_TEST(test_button_and_threshold_rules);
     RUN_TEST(test_hat_rules);
-    RUN_TEST(test_shift_chain_not_supported_yet);
+    RUN_TEST(test_shift_chain_rules);
+    RUN_TEST(test_shift_chain_mask_bit_order);
+    RUN_TEST(test_shift_chain_hal_and_lifecycle);
+    RUN_TEST(test_shift_chain_active_low_and_bit_order);
+    RUN_TEST(test_shift_chain_debounce_three_polls);
+    RUN_TEST(test_shift_chain_all_zero_disconnect);
+    RUN_TEST(test_shift_chain_drives_hat_and_buttons_or);
     RUN_TEST(test_hat_degrees_all_combinations);
     RUN_TEST(test_threshold_rising_and_falling);
     RUN_TEST(test_engine_buttons_or_invert_and_rest);

@@ -11,7 +11,7 @@ lib_extra_dirs = ../firmware_libs
 |---|---|---|
 | `DiyFraming` | COBS + CRC16-Modbus framing (`DiyFraming.h`, platform-independent) and a mutex-guarded COBS stream over an Arduino `Stream` (`DiyFrameStream.h`). Host side: `SimHubPlugin/FrameSerial.cs`. | any; stream part ESP32 only |
 | `DiyUsb` | Native USB composite HID + CDC: runtime VID/PID/product, every interface named after the product, 1200 baud → ROM bootloader. | ESP32-S3, arduino-esp32 3.3.x |
-| `InputElements` | The InputController's element engine: sources (digital pins, AS5600) → processors (axis, threshold, button, hat) → HID output slots, plus config validation. Plain config structs, static allocation, hardware behind `ie::Hal` (`ArduinoHal` on ESP32). Linked by `InputController/` only (FFB gateway: Plan 30 phase 5). | any; `ArduinoHal` ESP32 only |
+| `InputElements` | The InputController's element engine: sources (digital pins, 74HC165 shift-register chains, AS5600) → processors (axis, threshold, button, hat) → HID output slots, plus config validation. Plain config structs, static allocation, hardware behind `ie::Hal` (`ArduinoHal` on ESP32). Linked by `InputController/` only (FFB gateway: Plan 30 phase 5). | any; `ArduinoHal` ESP32 only |
 
 Rules:
 - **arduino-esp32 3.3.12 only.** Every hardware env in the repo is on that

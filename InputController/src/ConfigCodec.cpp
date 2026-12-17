@@ -20,6 +20,8 @@ static_assert(IC_ARRAY_COUNT(InputControllerConfig, hat_maps) == ie::kMaxHatMaps
 static_assert(sizeof(((InputControllerIdentity *)nullptr)->product_name) == ie::kProductNameMaxLen + 1,
               "product_name max_size mismatch");
 static_assert(IC_ARRAY_COUNT(InputControllerState, axes) == ie::kAxisCount, "state axes mismatch");
+static_assert(IC_ARRAY_COUNT(InputControllerState, shift_chain_bits) == ie::kMaxShiftChains, "state chains mismatch");
+static_assert(IC_ARRAY_COUNT(InputControllerState, shift_chain_raw) == ie::kMaxShiftChains, "state chains mismatch");
 static_assert(IC_ARRAY_COUNT(InputControllerState, hats) == ie::kHatCount, "state hats mismatch");
 static_assert(sizeof(((InputControllerState *)nullptr)->buttons.bytes) == ie::kButtonBytes, "state buttons mismatch");
 

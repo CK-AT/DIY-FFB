@@ -2,7 +2,7 @@
 
 // The element engine (Plan 30 §3): sources -> processors -> output slots.
 //
-//   tick():  poll sources (pins, AS5600)  ->  AxisProc  ->  axes
+//   tick():  poll sources (pins, shift chains, AS5600)  ->  AxisProc  ->  axes
 //                                            ThresholdButton, ButtonMap -> buttons (OR-ed)
 //                                            HatMap -> hats
 //
@@ -12,7 +12,9 @@
 //
 // The digital-pin debounce and the AS5600 axis path are a line-by-line port of
 // the GripController firmware (pre-Plan 30 InputController/src/Main.cpp), so
-// the MD500 default config behaves exactly as that firmware did.
+// the MD500 default config behaves exactly as that firmware did. The shift
+// chain is likewise a port of the FFB firmware's GripReader::poll()
+// (ESP32/src/GripReader.cpp), the Warthog grip reader on PCB 13.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -28,6 +30,20 @@ struct DigitalPinState {
     bool stable = false;    // pressed, debounced
     uint32_t last_change_ms = 0;
 };
+
+// One shift-register chain. Per-bit debounce as GripReader: a bit's output
+// flips only after the raw bit disagreed with it on debounce_polls
+// consecutive reads; a single agreeing read restarts the count.
+struct ShiftChainState {
+    uint8_t bus[kShiftChainMaxBytes] = {};     // last read, exactly as clocked in
+    uint8_t stable[kShiftChainMaxBytes] = {};  // debounced, pressed = 1 (GripReader::_data)
+    uint8_t counters[kShiftChainMaxBytes * 8] = {};
+};
+
+// Channel-indexed mask of chain bytes: bit n = channel n = bit (7 - n % 8) of
+// bytes[n / 8] (MSB of byte 0 first). The live view's form, independent of
+// the chain length.
+uint32_t shift_chain_mask(const uint8_t *bytes, uint32_t nbytes);
 
 struct As5600State {
     uint16_t raw_angle = 0;  // last good reading (held on error)
@@ -124,6 +140,7 @@ class Engine {
     uint32_t digital_stable_mask() const;
     uint32_t threshold_mask() const;
     const As5600State &as5600_state(size_t i) const { return _as5600[i]; }
+    const ShiftChainState &shift_chain_state(size_t i) const { return _chains[i]; }
     const AxisProcState &axis_proc_state(size_t i) const { return _axis[i]; }
 
   private:
@@ -137,6 +154,7 @@ class Engine {
 
     DigitalPinState _pins[kMaxDigitalPins];
     As5600State _as5600[kMaxAs5600];
+    ShiftChainState _chains[kMaxShiftChains];
     AxisProcState _axis[kMaxAxisProcs];
     ThresholdState _thresholds[kMaxThresholdButtons];
     ResolvedChannel _button_src[kMaxButtonMaps];

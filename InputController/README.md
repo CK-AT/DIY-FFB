@@ -22,8 +22,10 @@ grip is now just the built-in default config, with unchanged behaviour.
     calibration,
   - threshold buttons on an axis (two switch points, hysteresis),
   - 4-way hats from four digital channels.
-  - Shift-register chains (74HC165, the Warthog grip) arrive in phase 2; the
-    proto already has them, the firmware rejects them for now.
+  - 74HC165 shift-register chains (the Warthog grip), up to 2 (one per SPI
+    controller), 1-4 bytes each: a port of the FFB firmware's `GripReader`
+    (500 kHz, MODE0, MSB first, CS low + 5 us settle, 3-poll per-bit
+    debounce, active low, all-zero read = unplugged -> released).
 - **USB identity from the config**: product name + PID (`0x8230`..`0x823F`).
   Changing it saves the config and restarts the app so Windows re-enumerates
   (new COM port, game bindings for the device are lost).
@@ -48,6 +50,23 @@ becomes the AxisProc's stored calibration, so an update that keeps NVS keeps
 the calibration. The native tests run this config against a verbatim model of
 the old grip loop and require identical buttons and axis tick by tick.
 
+## Example config: Warthog grip
+
+`defaults::warthog_grip()` in [`src/DefaultConfig.cpp`](src/DefaultConfig.cpp),
+for a dedicated S3-Zero (not a first-boot default; load it from the plugin),
+identity `DIY-FFB-Grip-Warthog` / `0x8231`:
+
+| Element | Setting |
+|---|---|
+| Shift chain | 3 x 74HC165 (24 bits): CS GPIO 4, SCK GPIO 5, MISO GPIO 6; 500 kHz, MODE0, active low, 3-poll debounce, all-zero = unplugged |
+| Buttons 0-23 | chain bit *n* -> button *n* (bit 0 = MSB of the first byte) |
+
+Grip connector (from `docs/thrustmaster_grip_pinout.xlsx`, Mini-DIN-5): 1 VDD,
+2 CS, 3 CLK, 4 SDO (-> MISO), 5 GND. On PCB 13 the same chain runs on CS 8 /
+SCK 9 / MISO 10 with 3.3 V GPIO; VDD must not drive SDO above 3.3 V, so check
+what PCB 13 feeds VDD before wiring (Plan 30 §14). The hats are still plain
+buttons: which bits they are is not known yet (Plan 30 §12).
+
 ## Safety (a config must never take USB away)
 
 - **Validation** before anything is stored or applied: allowed pins only (not
@@ -69,7 +88,7 @@ the old grip loop and require identical buttons and axis tick by tick.
 
 ```sh
 pio run                     # -> ../OTA/firmware_input-controller-s3-zero.ffbota
-pio test -e native          # engine, validation, codec, MD500 vs. old grip
+pio test -e native          # engine, validation, codec, MD500 vs. old grip, chain vs. GripReader
 pio run -t upload           # flash from PlatformIO (1200 bps touch)
 ```
 

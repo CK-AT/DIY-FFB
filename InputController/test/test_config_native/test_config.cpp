@@ -12,6 +12,7 @@
 #include "DefaultConfig.h"
 #include "InputElements.h"
 #include "fake_hal.h"
+#include "grip_reader_reference.h"
 #include "grip_reference.h"
 #include "pb_encode.h"
 
@@ -92,6 +93,91 @@ void test_grip_calibration_migration() {
     TEST_ASSERT_TRUE(codec::validate(pb_cfg, board::kPolicy, el, r));
 }
 
+// ---- Built-in example: Warthog grip -------------------------------------------------------
+
+void test_warthog_valid_on_s3_zero() {
+    defaults::warthog_grip(pb_cfg);
+    ie::ValidationResult r;
+    TEST_ASSERT_TRUE_MESSAGE(codec::validate(pb_cfg, board::kPolicy, el, r), r.reason);
+    TEST_ASSERT_EQUAL(1, el.shift_chain_count);
+    const ie::ShiftChainCfg &c = el.shift_chains[0];
+    // The PCB-13 GripReader settings.
+    TEST_ASSERT_EQUAL_UINT32(3, c.bytes);
+    TEST_ASSERT_EQUAL_UINT32(500000, ie::shift_chain_freq_hz(c));
+    TEST_ASSERT_EQUAL_UINT32(0, c.spi_mode);
+    TEST_ASSERT_EQUAL_UINT32(3, ie::shift_chain_debounce_polls(c));
+    TEST_ASSERT_TRUE(c.active_low && c.disconnect_on_all_zero);
+    // Dedicated board: pins clear of the MD500's (I2C 1/2, buttons 8..11).
+    const uint32_t md500_pins[] = {1, 2, 8, 9, 10, 11};
+    for (uint32_t p : md500_pins) {
+        TEST_ASSERT_TRUE(c.sck != p && c.miso != p && c.cs != p);
+    }
+    // bit n -> button n, all 24, nothing else.
+    TEST_ASSERT_EQUAL(24, el.button_map_count);
+    for (uint32_t bit = 0; bit < 24; bit++) {
+        TEST_ASSERT_EQUAL_UINT32(defaults::kWarthogChainId, el.button_maps[bit].source.source);
+        TEST_ASSERT_EQUAL_UINT32(bit, el.button_maps[bit].source.bit);
+        TEST_ASSERT_EQUAL_UINT32(bit, el.button_maps[bit].output_button);
+        TEST_ASSERT_FALSE(el.button_maps[bit].invert);
+    }
+    TEST_ASSERT_EQUAL(0, el.hat_map_count + el.digital_pin_count + el.as5600_count + el.axis_proc_count +
+                             el.threshold_button_count + el.i2c_bus_count);
+    // Its own PID, never the MD500's.
+    TEST_ASSERT_EQUAL_UINT32(0x8231, el.identity.pid);
+}
+
+void test_warthog_encode_decode_round_trip() {
+    defaults::warthog_grip(pb_cfg);
+    size_t len = codec::encode_config(pb_cfg, buf, sizeof(buf));
+    TEST_ASSERT_TRUE(len > 0);
+    TEST_ASSERT_TRUE(codec::decode_config(buf, len, pb_cfg2));
+    static uint8_t buf2[sizeof(buf)];
+    size_t len2 = codec::encode_config(pb_cfg2, buf2, sizeof(buf2));
+    TEST_ASSERT_EQUAL(len, len2);
+    TEST_ASSERT_EQUAL_MEMORY(buf, buf2, len);
+    // Every chain field survives the wire.
+    const InputControllerShiftRegChain &a = pb_cfg.shift_chains[0];
+    const InputControllerShiftRegChain &b = pb_cfg2.shift_chains[0];
+    TEST_ASSERT_EQUAL(1, pb_cfg2.shift_chains_count);
+    TEST_ASSERT_EQUAL_UINT32(a.id, b.id);
+    TEST_ASSERT_EQUAL_UINT32(a.sck, b.sck);
+    TEST_ASSERT_EQUAL_UINT32(a.miso, b.miso);
+    TEST_ASSERT_EQUAL_UINT32(a.cs, b.cs);
+    TEST_ASSERT_EQUAL_UINT32(a.bytes, b.bytes);
+    TEST_ASSERT_EQUAL_UINT32(a.freq_hz, b.freq_hz);
+    TEST_ASSERT_EQUAL_UINT32(a.spi_mode, b.spi_mode);
+    TEST_ASSERT_EQUAL_UINT32(a.debounce_polls, b.debounce_polls);
+    TEST_ASSERT_EQUAL(a.active_low, b.active_low);
+    TEST_ASSERT_EQUAL(a.disconnect_on_all_zero, b.disconnect_on_all_zero);
+    TEST_ASSERT_TRUE(codec::same_identity(pb_cfg.identity, pb_cfg2.identity));
+    ie::ValidationResult r;
+    TEST_ASSERT_TRUE_MESSAGE(codec::validate(pb_cfg2, board::kPolicy, el, r), r.reason);
+
+    // And inside a framed envelope, as the plugin sends it.
+    msg = InputControllerMessage_init_zero;
+    msg.which_payload = InputControllerMessage_config_tag;
+    msg.payload.config = pb_cfg;
+    size_t flen = codec::encode_frame(msg, buf, sizeof(buf));
+    TEST_ASSERT_TRUE(codec::decode_frame(buf, flen, msg2));
+    TEST_ASSERT_EQUAL(24, msg2.payload.config.button_maps_count);
+    TEST_ASSERT_EQUAL_UINT32(23, msg2.payload.config.button_maps[23].source.bit);
+}
+
+void test_shift_chain_forbidden_pins_on_s3_zero() {
+    const uint32_t forbidden[] = {0, 3, 19, 20, 21, 26, 32, 45, 46};
+    for (uint32_t pin : forbidden) {
+        for (int field = 0; field < 3; field++) {
+            defaults::warthog_grip(pb_cfg);
+            InputControllerShiftRegChain &c = pb_cfg.shift_chains[0];
+            uint32_t *target = field == 0 ? &c.sck : (field == 1 ? &c.miso : &c.cs);
+            *target = pin;
+            ie::ValidationResult r;
+            TEST_ASSERT_FALSE(codec::validate(pb_cfg, board::kPolicy, el, r));
+            TEST_ASSERT_EQUAL_UINT32((uint32_t)ie::Error::PIN_NOT_ALLOWED, (uint32_t)r.error);
+        }
+    }
+}
+
 // ---- Board policy (S3-Zero) -----------------------------------------------------------
 
 void test_s3_zero_forbidden_pins() {
@@ -147,6 +233,12 @@ void test_full_config_fits_frame_buffer() {
     pb_cfg.threshold_buttons_count = ie::kMaxThresholdButtons;
     pb_cfg.axis_procs_count = ie::kMaxAxisProcs;
     for (size_t i = 0; i < ie::kMaxAxisProcs; i++) pb_cfg.axis_procs[i].stored_min = -1;  // 10-byte varint
+    pb_cfg.shift_chains_count = ie::kMaxShiftChains;
+    for (size_t i = 0; i < ie::kMaxShiftChains; i++) {
+        InputControllerShiftRegChain &c = pb_cfg.shift_chains[i];
+        c.id = c.sck = c.miso = c.cs = c.bytes = c.freq_hz = c.spi_mode = c.debounce_polls = 0xFFFFFFFF;
+        c.active_low = c.disconnect_on_all_zero = true;
+    }
     msg = InputControllerMessage_init_zero;
     msg.which_payload = InputControllerMessage_config_tag;
     msg.payload.config = pb_cfg;
@@ -284,6 +376,102 @@ void test_md500_equals_grip_stored_calibration() {
     run_equivalence(13, true, 0, 4095, 20000);
 }
 
+// ---- Warthog config on the engine == GripReader on PCB 13 -----------------------------------
+//
+// The chain gets the same wire bytes as a verbatim GripReader model every tick:
+// a grip whose buttons are pressed and released with contact bounce, noisy
+// single-bit glitches, unplug periods (all 0x00, as a floating MISO reads) and
+// stuck-high reads. Every tick, button n must equal GripReader::isPressed(n).
+
+namespace {
+
+void run_chain_equivalence(uint32_t seed, uint32_t bytes, int ticks) {
+    defaults::warthog_grip(pb_cfg);
+    // Same config shape for other chain lengths (GripReader takes 1..4).
+    pb_cfg.shift_chains[0].bytes = bytes;
+    pb_cfg.button_maps_count = bytes * 8;
+    for (uint32_t bit = 0; bit < bytes * 8; bit++) {
+        pb_cfg.button_maps[bit].has_source = true;
+        pb_cfg.button_maps[bit].source.source = defaults::kWarthogChainId;
+        pb_cfg.button_maps[bit].source.bit = bit;
+        pb_cfg.button_maps[bit].output_button = bit;
+    }
+    ie::ValidationResult r;
+    TEST_ASSERT_TRUE_MESSAGE(codec::validate(pb_cfg, board::kPolicy, el, r), r.reason);
+
+    FakeHal hal;
+    engine.begin(el, hal);
+    grip_reader_ref::GripReader ref;
+    ref.setup((uint8_t)bytes);
+
+    Lcg rng(seed);
+    const uint32_t nbits = bytes * 8;
+    bool held[32] = {};   // the switch positions (pressed = true)
+    int unplugged = 0;    // remaining ticks of an unplug period
+    int presses = 0, releases_by_unplug = 0, filtered_glitches = 0;
+    bool prev[32] = {};
+    for (int t = 0; t < ticks; t++) {
+        // Switches change now and then.
+        for (uint32_t b = 0; b < nbits; b++) {
+            if (rng.next() % 150 == 0) held[b] = !held[b];
+        }
+        if (unplugged == 0 && rng.next() % 400 == 0) unplugged = rng.range(1, 12);
+
+        uint8_t wire[4] = {};
+        if (unplugged > 0) {
+            unplugged--;  // all 0x00
+        } else {
+            for (uint32_t b = 0; b < nbits; b++) {
+                bool pressed = held[b];
+                // Bounce/noise: a single read of the opposite level.
+                if (rng.next() % 40 == 0) pressed = !pressed;
+                // Active low on the wire.
+                if (!pressed) wire[b / 8] |= (uint8_t)(1u << (7 - b % 8));
+            }
+            if (rng.next() % 500 == 0) memset(wire, 0xFF, sizeof(wire));  // stuck high: all released
+        }
+        memcpy(hal.chain[0], wire, sizeof(wire));
+        hal.now_ms += 4;
+        engine.tick();
+        ref.poll(wire);
+
+        const ie::Outputs &o = engine.outputs();
+        char what[64];
+        snprintf(what, sizeof(what), "seed %u bytes %u tick %d", (unsigned)seed, (unsigned)bytes, t);
+        for (uint32_t b = 0; b < nbits; b++) {
+            bool want = ref.isPressed((uint8_t)b);
+            TEST_ASSERT_EQUAL_MESSAGE(want, o.button(b), what);
+            presses += (want && !prev[b]);
+            if (!want && prev[b] && unplugged > 0) releases_by_unplug++;
+            if (want == prev[b] && held[b] != want) filtered_glitches++;
+            prev[b] = want;
+        }
+        for (uint32_t b = nbits; b < ie::kButtonCount; b++) TEST_ASSERT_FALSE_MESSAGE(o.button(b), what);
+        for (size_t h = 0; h < ie::kHatCount; h++) TEST_ASSERT_EQUAL_INT16(ie::kHatCentered, o.hats[h]);
+        // The live view reports GripReader's debounced bytes.
+        for (uint32_t i = 0; i < bytes; i++) {
+            TEST_ASSERT_EQUAL_HEX8_MESSAGE(ref.getRawByte((uint8_t)i), engine.shift_chain_state(0).stable[i], what);
+        }
+    }
+    // Coverage: the run must exercise what it compares.
+    TEST_ASSERT_TRUE(presses > 20);
+    TEST_ASSERT_TRUE(releases_by_unplug > 0);
+    TEST_ASSERT_TRUE(filtered_glitches > 0);
+    engine.end();
+}
+
+}  // namespace
+
+void test_warthog_equals_grip_reader() {
+    for (uint32_t seed = 1; seed <= 6; seed++) run_chain_equivalence(seed, 3, 20000);
+}
+
+void test_shift_chain_equals_grip_reader_all_lengths() {
+    run_chain_equivalence(21, 1, 20000);
+    run_chain_equivalence(22, 2, 20000);
+    run_chain_equivalence(24, 4, 20000);
+}
+
 int main(int, char **) {
     UNITY_BEGIN();
     RUN_TEST(test_md500_matches_grip_config);
@@ -296,5 +484,10 @@ int main(int, char **) {
     RUN_TEST(test_decode_rejects_too_many_elements);
     RUN_TEST(test_md500_equals_grip_auto_calibration);
     RUN_TEST(test_md500_equals_grip_stored_calibration);
+    RUN_TEST(test_warthog_valid_on_s3_zero);
+    RUN_TEST(test_warthog_encode_decode_round_trip);
+    RUN_TEST(test_shift_chain_forbidden_pins_on_s3_zero);
+    RUN_TEST(test_warthog_equals_grip_reader);
+    RUN_TEST(test_shift_chain_equals_grip_reader_all_lengths);
     return UNITY_END();
 }

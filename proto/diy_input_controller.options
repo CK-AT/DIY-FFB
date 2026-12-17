@@ -28,6 +28,7 @@ InputControllerApplyResult.field              max_size:48
 InputControllerApplyResult.reason             max_size:96
 
 InputControllerState.shift_chain_bits         max_count:2
+InputControllerState.shift_chain_raw          max_count:2
 InputControllerState.as5600                   max_count:2
 InputControllerState.axis_procs               max_count:8
 InputControllerState.buttons                  max_size:16

@@ -91,6 +91,41 @@ void md500_collective(InputControllerConfig &out) {
     out.threshold_buttons[0].output_button = sizeof(kButtonPins);
 }
 
+void warthog_grip(InputControllerConfig &out) {
+    out = InputControllerConfig_init_zero;
+
+    out.has_identity = true;
+    strncpy(out.identity.product_name, "DIY-FFB-Grip-Warthog", sizeof(out.identity.product_name) - 1);
+    out.identity.pid = 0x8231;
+
+    // GripReader on PCB 13 (ESP32/src/GripReader.cpp, Main.h HAS_GRIP_SPI):
+    // 500 kHz, MODE0, MSB first, 3-poll debounce, inverted, all-zero = unplugged.
+    // Written out rather than left at 0 (= the same defaults) so the config
+    // reads as what it is in the plugin's editor.
+    out.shift_chains_count = 1;
+    InputControllerShiftRegChain &c = out.shift_chains[0];
+    c.id = kWarthogChainId;
+    c.sck = kWarthogSck;
+    c.miso = kWarthogMiso;
+    c.cs = kWarthogCs;
+    c.bytes = kWarthogBytes;
+    c.freq_hz = 500000;
+    c.spi_mode = 0;
+    c.debounce_polls = 3;
+    c.active_low = true;
+    c.disconnect_on_all_zero = true;
+
+    out.button_maps_count = kWarthogBytes * 8;
+    for (uint32_t bit = 0; bit < kWarthogBytes * 8; bit++) {
+        InputControllerButtonMap &m = out.button_maps[bit];
+        m.has_source = true;
+        m.source.source = kWarthogChainId;
+        m.source.bit = bit;
+        m.output_button = bit;
+        m.invert = false;
+    }
+}
+
 bool apply_grip_calibration(InputControllerConfig &cfg, int32_t min_abs, int32_t span) {
     // The grip only ever saved span > 0 and min in 0..4095 (it stored the
     // absolute angle mod 4096); anything else is not a calibration it wrote.

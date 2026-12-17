@@ -156,6 +156,16 @@ void Engine::reset_outputs() {
     for (size_t i = 0; i < kAxisCount; i++) _out.axes[i] = kAxisRest;
 }
 
+// ---- ShiftRegChain ----------------------------------------------------------------
+
+uint32_t shift_chain_mask(const uint8_t *bytes, uint32_t nbytes) {
+    uint32_t m = 0;
+    for (uint32_t n = 0; n < nbytes * 8 && n < 32; n++) {
+        if ((bytes[n / 8] >> (7 - n % 8)) & 1) m |= (uint32_t)1 << n;
+    }
+    return m;
+}
+
 ResolvedChannel Engine::resolve(const ChannelRef &ref) const {
     ResolvedChannel ch;
     if (!ref.present) return ch;
@@ -170,10 +180,11 @@ bool Engine::read_channel(const ResolvedChannel &ch) const {
     switch (ch.kind) {
         case ElementKind::DIGITAL_PIN:
             return _pins[ch.index].stable;
+        case ElementKind::SHIFT_CHAIN:
+            // GripReader::isPressed(): MSB of byte 0 is channel 0.
+            return (_chains[ch.index].stable[ch.bit / 8] >> (7 - ch.bit % 8)) & 1;
         default:
-            // NONE (direction not wired). SHIFT_CHAIN arrives in phase 2;
-            // validate() rejects it until then.
-            return false;
+            return false;  // NONE: direction not wired
     }
 }
 
@@ -181,6 +192,7 @@ void Engine::end() {
     if (_hal != nullptr) {
         for (size_t i = 0; i < _cfg.digital_pin_count; i++) _hal->pin_release((uint8_t)_cfg.digital_pins[i].pin);
         for (size_t i = 0; i < _cfg.i2c_bus_count; i++) _hal->i2c_end((uint8_t)_cfg.i2c_buses[i].bus);
+        for (size_t i = 0; i < _cfg.shift_chain_count; i++) _hal->spi_end((uint8_t)i);
     }
     _hal = nullptr;
     reset_outputs();
@@ -193,6 +205,7 @@ void Engine::begin(const Config &cfg, Hal &hal) {
     // State back to power-on values.
     for (auto &p : _pins) p = DigitalPinState();
     for (auto &a : _as5600) a = As5600State();
+    for (auto &c : _chains) c = ShiftChainState();
     for (auto &a : _axis) a = AxisProcState();
     for (auto &t : _thresholds) t = ThresholdState();
 
@@ -227,6 +240,12 @@ void Engine::begin(const Config &cfg, Hal &hal) {
         const I2cBusCfg &b = _cfg.i2c_buses[i];
         hal.i2c_begin((uint8_t)b.bus, (uint8_t)b.sda, (uint8_t)b.scl, b.freq_hz, b.internal_pullups);
     }
+    // Chain i on SPI controller i (one chain per controller, never shared).
+    // A controller that fails to start reads all zeros (released).
+    for (size_t i = 0; i < _cfg.shift_chain_count; i++) {
+        const ShiftChainCfg &c = _cfg.shift_chains[i];
+        hal.spi_begin((uint8_t)i, (uint8_t)c.sck, (uint8_t)c.miso, (uint8_t)c.cs);
+    }
     _hal = &hal;
 }
 
@@ -248,6 +267,42 @@ void Engine::tick() {
             b.last_change_ms = now;
         } else if (b.stable != raw && (now - b.last_change_ms) >= c.debounce_ms) {
             b.stable = raw;
+        }
+    }
+
+    // Shift-register chains: GripReader::poll(), generalised over the polarity
+    // and the disconnect rule (the Warthog: active low, all-zero = unplugged).
+    for (size_t i = 0; i < _cfg.shift_chain_count; i++) {
+        const ShiftChainCfg &c = _cfg.shift_chains[i];
+        ShiftChainState &s = _chains[i];
+        const uint32_t nbytes = c.bytes;
+        hal.spi_read((uint8_t)i, (uint8_t)c.cs, shift_chain_freq_hz(c), (uint8_t)c.spi_mode, kShiftChainSettleUs, s.bus,
+                     nbytes);
+
+        uint8_t pressed[kShiftChainMaxBytes];
+        bool all_zero = true;
+        for (uint32_t b = 0; b < nbytes; b++) {
+            if (s.bus[b] != 0x00) all_zero = false;
+            pressed[b] = c.active_low ? (uint8_t)~s.bus[b] : s.bus[b];
+        }
+        // Judged on the bus bytes, before inversion, as GripReader does: with
+        // the grip unplugged MISO reads 0x00 throughout, which for an
+        // active-low chain would otherwise be "everything pressed". The
+        // release still goes through the debounce below, as in GripReader.
+        if (c.disconnect_on_all_zero && all_zero) memset(pressed, 0, sizeof(pressed));
+
+        const uint32_t polls = shift_chain_debounce_polls(c);
+        for (uint32_t bit = 0; bit < nbytes * 8; bit++) {
+            const uint32_t byte_idx = bit / 8;
+            const uint8_t mask = (uint8_t)(1u << (7 - bit % 8));
+            const bool raw_bit = (pressed[byte_idx] & mask) != 0;
+            const bool cur_bit = (s.stable[byte_idx] & mask) != 0;
+            if (raw_bit == cur_bit) {
+                s.counters[bit] = 0;
+            } else if (++s.counters[bit] >= polls) {
+                s.stable[byte_idx] ^= mask;
+                s.counters[bit] = 0;
+            }
         }
     }
 

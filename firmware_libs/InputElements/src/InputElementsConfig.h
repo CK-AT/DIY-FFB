@@ -23,6 +23,10 @@ namespace ie {
 static constexpr size_t kMaxI2cBuses = 2;  // the S3 has two I2C controllers
 static constexpr size_t kMaxDigitalPins = 24;
 static constexpr size_t kMaxAs5600 = 2;  // fixed address 0x36: one per bus
+// One chain per general-purpose SPI controller: the S3 has exactly two (GPSPI2
+// "FSPI" and GPSPI3 "HSPI"; SPI0/1 belong to the in-package flash/PSRAM).
+// Chain i (list index) owns SPI controller i of the Hal, so chains never share
+// a bus and need no locking (ArduinoHal: 0 = HSPI as GripReader, 1 = FSPI).
 static constexpr size_t kMaxShiftChains = 2;
 static constexpr size_t kMaxAxisProcs = 8;
 static constexpr size_t kMaxThresholdButtons = 16;
@@ -82,19 +86,42 @@ struct As5600Cfg {
     uint32_t max_step;
 };
 
-// Phase 2 (Plan 30 §3.1). Carried through so validate() can reject it by name.
+// 74HC165-style shift-register chain read over SPI (Plan 30 §3.1): a port of
+// the FFB firmware's GripReader (ESP32/src/GripReader.cpp), which reads the
+// Warthog grip on PCB 13. Channel n = bit (7 - n % 8) of byte n / 8, i.e. the
+// MSB of the first byte clocked in is channel 0, as GripReader::isPressed().
+//
+// proto3 has no field defaults, so 0 in freq_hz / debounce_polls means "the
+// GripReader value" (kShiftChainDefault*); spi_mode 0 is already its MODE0.
+// The two bools have no "unset": whoever builds a config sets them (GripReader:
+// both true).
 struct ShiftChainCfg {
     uint32_t id;
     uint32_t sck;
     uint32_t miso;
-    uint32_t cs;
-    uint32_t bytes;
-    uint32_t freq_hz;
-    uint32_t spi_mode;
-    uint32_t debounce_polls;
-    bool active_low;
-    bool disconnect_on_all_zero;
+    uint32_t cs;                   // driven by the engine, LOW for the transfer
+    uint32_t bytes;                // 1..kShiftChainMaxBytes
+    uint32_t freq_hz;              // 0 = kShiftChainDefaultFreqHz
+    uint32_t spi_mode;             // 0..3
+    uint32_t debounce_polls;       // 0 = kShiftChainDefaultDebouncePolls
+    bool active_low;               // pressed = 0 on the wire (the Warthog grip)
+    bool disconnect_on_all_zero;   // all-zero read = unplugged: release everything
 };
+
+// GripReader's values (ESP32/src/GripReader.cpp, .h).
+static constexpr uint32_t kShiftChainMaxBytes = 4;
+static constexpr uint32_t kShiftChainDefaultFreqHz = 500000;  // conservative over the grip cable
+static constexpr uint32_t kShiftChainDefaultDebouncePolls = 3;
+// CS low -> first clock edge. The Warthog's CS drives the 74HC165 clock
+// enable; GripReader waits 5 us before clocking.
+static constexpr uint32_t kShiftChainSettleUs = 5;
+
+inline uint32_t shift_chain_freq_hz(const ShiftChainCfg &c) {
+    return c.freq_hz == 0 ? kShiftChainDefaultFreqHz : c.freq_hz;
+}
+inline uint32_t shift_chain_debounce_polls(const ShiftChainCfg &c) {
+    return c.debounce_polls == 0 ? kShiftChainDefaultDebouncePolls : c.debounce_polls;
+}
 
 // A digital channel: element id + bit. present=false = not wired (HatMap
 // directions may be left out); it then never reads as pressed.

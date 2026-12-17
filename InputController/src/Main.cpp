@@ -130,7 +130,7 @@ void send_info() {
     l.max_i2c_buses = ie::kMaxI2cBuses;
     l.max_digital_pins = ie::kMaxDigitalPins;
     l.max_as5600 = ie::kMaxAs5600;
-    l.max_shift_chains = 0;  // phase 2
+    l.max_shift_chains = ie::kMaxShiftChains;
     l.max_axis_procs = ie::kMaxAxisProcs;
     l.max_threshold_buttons = ie::kMaxThresholdButtons;
     l.max_button_maps = ie::kMaxButtonMaps;
@@ -188,6 +188,15 @@ void send_state() {
             s.as5600[i].read_ok = a.read_ok;
             s.as5600[i].agc = a.agc;
             s.as5600[i].status = a.status;
+        }
+        // Shift chains: both values are kept by every tick anyway (no extra
+        // bus traffic), so unlike the AS5600 diagnostics nothing extra is read.
+        s.shift_chain_bits_count = c.shift_chain_count;
+        s.shift_chain_raw_count = c.shift_chain_count;
+        for (size_t i = 0; i < c.shift_chain_count; i++) {
+            const ie::ShiftChainState &sc = engine.shift_chain_state(i);
+            s.shift_chain_bits[i] = ie::shift_chain_mask(sc.stable, c.shift_chains[i].bytes);
+            s.shift_chain_raw[i] = ie::shift_chain_mask(sc.bus, c.shift_chains[i].bytes);
         }
         s.axis_procs_count = c.axis_proc_count;
         for (size_t i = 0; i < c.axis_proc_count; i++) {

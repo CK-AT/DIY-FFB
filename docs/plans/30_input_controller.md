@@ -87,7 +87,7 @@ In this document "controller" means an InputController.
 | **I2cBus** | `bus` (0/1), `sda`, `scl`, `freq_hz`, `internal_pullups` | 2 hardware controllers on the S3. Today's grip runs 100 kHz on internal pull-ups. |
 | **DigitalPin** | `pin`, `pull` (up/down/none), `active_low`, `debounce_ms` | From today's `BUTTON_PINS` handling (5 ms debounce). |
 | **As5600** | `bus`, `invert`, `max_step` | Port of today's grip code: 0/4095 unwrap, glitch reject (`MAX_ANGLE_STEP` 512), auto-calibration. The AS5600 has a **fixed address 0x36**, so at most one per I2C bus (two per board) until a mux or an AS5600L is supported. |
-| **ShiftRegChain** | `sck`, `miso`, `cs`, `bytes` (1–4), `freq_hz`, `spi_mode`, `debounce_polls`, `active_low`, `disconnect_on_all_zero` | Direct port of [GripReader](../../ESP32/src/GripReader.cpp), proven with the Warthog grip on PCB 13: HSPI, 500 kHz, MODE0, MSB first, CS drives CE, 5 µs settle, per-bit debounce of 3 polls, an all-zero read means the grip is unplugged. Defaults = those values. Bit *n* = MSB of byte 0 first, same as `isPressed()`. |
+| **ShiftRegChain** | `sck`, `miso`, `cs`, `bytes` (1–4), `freq_hz`, `spi_mode`, `debounce_polls`, `active_low`, `disconnect_on_all_zero` | Direct port of [GripReader](../../ESP32/src/GripReader.cpp), proven with the Warthog grip on PCB 13: HSPI, 500 kHz, MODE0, MSB first, CS drives CE, 5 µs settle, per-bit debounce of 3 polls, an all-zero read means the grip is unplugged. Defaults = those values (proto3 has no defaults: `freq_hz`/`debounce_polls` 0 mean 500 kHz / 3; the bools are set explicitly). Bit *n* = MSB of byte 0 first, same as `isPressed()`. At most **2** chains, one per general-purpose SPI controller (chain 0 on HSPI like GripReader, chain 1 on FSPI); details §13.2. |
 | **AxisProc** | `source`, `output_axis`, calibration (`auto` \| `stored min/span`), `invert`, `deadzone_low/high` | Calibration replaces NVS namespace `grip` (§5.2). |
 | **ThresholdButton** | `source` (an AxisProc), `on`, `off`, `output_button` | Generalises today's `AXIS_BUTTON_THRESHOLD`/`HYSTERESIS`. Two thresholds rather than threshold + hysteresis: `on > off` fires on rising travel, `on < off` on falling. Uses the processed 0..1 travel, like today. |
 | **ButtonMap** | `source` (digital channel), `output_button`, `invert` | |
@@ -230,8 +230,8 @@ message InputControllerMessage {
   `as5600`, `shift_chains`, `axis_procs`, `threshold_buttons`, `button_maps`,
   `hat_maps`.
 - **`InputControllerState`:**
-  - raw source values (pin bits, shift-chain bytes, AS5600 raw angle + AGC +
-    magnet status);
+  - raw source values (pin bits, shift-chain bits as read and debounced,
+    AS5600 raw angle + AGC + magnet status);
   - processed axis values and the output button/hat/axis state.
   - **Streamed at 20–30 Hz only between `command.start_stream` /
     `stop_stream`**, with a 5 s keep-alive from the plugin. This is a lesson from
@@ -346,7 +346,7 @@ What's already duplicated or near-duplicate between the two firmwares:
 | USB string descriptor callback (product name on every interface string, MAC serial) | `ESP32/src/Main.cpp` | `GripController/src/Main.cpp`, copied |
 | 1200 bps → bootloader handler, `enableReboot(false)` | `ESP32/src/Main.cpp` | copied |
 | COBS + CRC16 framing | `SerialManager` + `MessageTools` | — (needed in phase 1) |
-| Shift-register reader | `GripReader` | — (phase 2 ports it) |
+| Shift-register reader | `GripReader` | ported in phase 2 (`InputElements` ShiftRegChain) |
 | Version + `.ffbota` scripts | `ESP32/scripts/` | already shared via `../ESP32/scripts` |
 
 **Pros of sharing**
@@ -402,21 +402,32 @@ Ship these as JSON in the plugin and one compiled-in default in the firmware:
   - identity `DIY-FFB-Grip-MD500-Collective` / `0x8230`.
 
   This is also the firmware's first-boot default (§5.2).
-- **Warthog HOTAS grip:**
-  - ShiftRegChain with the PCB-13 settings (3 bytes, 500 kHz, MODE0);
-  - bits → buttons, with hat bits → HatMap.
-  - Pins must be re-chosen for the S3-Zero. PCB 13 uses CS 8 / SCK 9 / MISO 10,
-    which collide with the MD500 buttons but are fine on a dedicated board.
-  - Bit-to-button assignment: take the current PCB-13 mapping (bit *n* →
-    button 24 + *n*) as the starting point, then split out the hat bits.
+- **Warthog HOTAS grip** (`defaults::warthog_grip()`, phase 2; an example,
+  not a first-boot default):
+  - ShiftRegChain with the PCB-13 settings (3 bytes, 500 kHz, MODE0, active
+    low, 3-poll debounce, all-zero = unplugged);
+  - pins on a dedicated S3-Zero: **CS 4 / SCK 5 / MISO 6** (header pins, not
+    forbidden, clear of the MD500's 1/2/8–11; PCB 13 uses CS 8 / SCK 9 /
+    MISO 10). Grip connector per `docs/thrustmaster_grip_pinout.xlsx`
+    (Mini-DIN-5): 1 VDD, 2 CS, 3 CLK, 4 SDO, 5 GND;
+  - bit *n* → button *n* (0–23). PCB 13 uses 24 + *n* only because its low
+    buttons belong to the FFB functions; a dedicated controller starts at 0,
+    inside WinMM's 32 buttons;
+  - **no HatMaps yet:** the hat bits are unknown (§12). Once read from the
+    live view, replace those button maps with HatMaps;
+  - identity `DIY-FFB-Grip-Warthog` / `0x8231`.
 
 ## 12. Open questions
 
 - ~~**Exact 8-axis set** exposed by Joystick_ESP32S2 (§4).~~ Answered in
   phase 1 from the library source: X, Y, Z, Rx, Ry, Rz, Rudder, Throttle (§4).
   Only the DirectInput view of Rudder/Throttle is left for the hardware test.
-- **Warthog hat bits:** which of the 24 bits form the hats (read them from the
-  live view in phase 2).
+- **Warthog hat bits:** which of the 24 bits form the hats. Still open after
+  phase 2: nothing in the repo says. `docs/thrustmaster_grip_pinout.xlsx` is
+  the connector wiring (RJ45 / ribbon / Mini-DIN-5 → VDD, CS, CLK, SDO, GND),
+  not a bit map, and PCB 13 maps all 24 bits as plain buttons. Read them with
+  the plugin's live view (phase 3: `InputControllerState.shift_chain_bits`) or
+  in `joy.cpl` with the phase-2 Warthog config, then add the HatMaps to §11.
 - **Does the HOTAS stay on PCB 13 once a dedicated controller exists?** If so,
   phase 5 is worth doing; otherwise `GripReader` can be retired.
 
@@ -426,7 +437,7 @@ Ship these as JSON in the plugin and one compiled-in default in the firmware:
 |---|---|---|
 | **0** ✅ | Shared firmware libs (§10.2): extract `DiyFraming` and `DiyUsb` from the FFB firmware, switch the FFB main env to them | FFB firmware behaves unchanged on PCB 13 (protocol, HID name, 1200 bps flash). **Done 2026-12-17, compile + native tests only** (`test_framing_native`: CRC check value, COBS vectors, 1–1600 B round trips, overflow/truncation); hardware check deferred to the end of the plan. `DiyFraming` has its own COBS (PacketSerial and FastCRC dropped): its decoder never delivers empty, overflowed or truncated frames, which PacketSerial did |
 | **1** ✅ | Rename `GripController/` → `InputController/`. Firmware core: element engine (DigitalPin, As5600, AxisProc, ThresholdButton, ButtonMap, HatMap), fixed 128/2/8 descriptor, `diy_input_controller.proto`, NVS storage + validation + safe mode, runtime identity, migration from the `grip` namespace, built-in MD500 default | MD500 grip flashed with keep-config behaves exactly as before (same buttons, axis, threshold, calibration kept); a corrupt config forces safe mode with USB alive; a 1200 bps re-flash works from safe mode. **Done 2026-12-17, compile + native tests only; hardware test deferred to the end of the plan.** Deviations: §13.1 |
-| **2** | ShiftRegChain (port of `GripReader`) + Warthog config on a dedicated S3-Zero | all 24 bits and both hats correct in `joy.cpl`; disconnecting the grip releases all buttons |
+| **2** ✅ | ShiftRegChain (port of `GripReader`) + Warthog config on a dedicated S3-Zero | all 24 bits and both hats correct in `joy.cpl`; disconnecting the grip releases all buttons. **Done 2026-12-17, compile + native tests only; hardware test deferred to the end of the plan.** Hats not mapped yet (§12). Deviations: §13.2 |
 | **3** | Plugin: scanner range + serial tracking, `InputControllerConnection`, minimal tab (info, identity, JSON import/export, live view, calibration commands), backups | change PID + name from the plugin → device re-enumerates, plugin finds it again by serial, config intact |
 | **4** | Full element editor UI with pin/conflict checks | build the MD500 config from scratch in the UI without touching JSON |
 | **5** (opt.) | FFB gateway links `InputElements` in place of `HAS_GRIP_SPI`; FFB proto imports the input config (§10.1) | PCB 13 HOTAS unchanged in behaviour, now configured from the plugin |
@@ -498,6 +509,57 @@ Where the implementation differs from or adds to the text above:
   criterion; Rudder/Throttle in `joy.cpl` (§4); safe-mode entry with a config
   that crashes in `begin()` on a board with a reachable BOOT button (§14);
   1200 baud flash from safe mode.
+
+### 13.2 Phase 2 notes and deviations
+
+- **Element:** `ShiftChainCfg` / `ShiftChainState` in `InputElements`; the
+  engine reads every chain once per 4 ms tick, before the AS5600s. The
+  inversion, all-zero rule and per-bit debounce are `GripReader::poll()` line
+  for line, generalised by `active_low` and `disconnect_on_all_zero`. The
+  all-zero test is on the bus bytes *before* inversion (as GripReader), and the
+  release still goes through the debounce (3 reads), as on PCB 13.
+- **Hal:** `spi_begin(host, sck, miso, cs)`, `spi_end(host)`,
+  `spi_read(host, cs, freq, mode, settle_us, out, len)`. The bus sequence (CS
+  as a GPIO driven LOW, 5 µs settle, `transfer(0x00)` per byte MSB first, CS
+  HIGH) is in `ArduinoHal`, verbatim from GripReader; no MOSI, no hardware CS.
+  Static `SPIClass` objects instead of GripReader's `new` (no heap on apply).
+  A controller that fails to start reads all zeros = released.
+- **`max_shift_chains = 2`:** the S3 has two general-purpose SPI controllers
+  (GPSPI2 = FSPI, GPSPI3 = HSPI; SPI0/1 run the in-package flash/PSRAM), and
+  nothing else in the InputController uses SPI. Chain *i* owns controller *i*
+  (0 = HSPI, the one GripReader uses, so a one-chain config runs on the same
+  peripheral; 1 = FSPI). Sharing one bus between chains (common SCK/MISO,
+  separate CS) would allow more, but isn't needed and isn't supported: all
+  three pins of a chain are exclusive.
+- **Validation:** ids in the shared namespace; sck/miso/cs claimed against
+  every other element incl. I2C and the board policy; `bytes` 1–4;
+  `freq_hz` 0 or 100 kHz–4 MHz (the S3 divider bottoms out near 78 kHz; above
+  8× the proven 500 kHz a grip cable is the limit); `spi_mode` 0–3;
+  `debounce_polls` 0–50; channel bits < `bytes × 8`. `NOT_SUPPORTED` is no
+  longer produced by any element (the code stays in the enum).
+- **Debounce time:** the count of reads is GripReader's, the read rate isn't.
+  PCB 13 polls the grip from the joystick update at ~100 Hz (every > 10 ms),
+  so 3 reads ≈ 33 ms; the InputController reads every 4 ms tick, so 3 reads ≈
+  12 ms (less latency, still far above microswitch bounce). If the hardware
+  test shows chatter, `debounce_polls = 8` restores the PCB-13 time constant.
+- **Live view:** `InputControllerState.shift_chain_bits` (debounced, pressed =
+  1) and the new field 12 `shift_chain_raw` (wire levels as clocked in, before
+  inversion/disconnect/debounce; 0 = unplugged), both channel-indexed (bit *n* =
+  channel *n*). Sent only while streaming; they cost no extra bus traffic.
+- **Tests** (`pio test -e native` in `InputController/`): engine — chain
+  validation, bit order, Hal calls + teardown, active low/high, 3-read
+  debounce, all-zero disconnect, chain channels in a hat and OR-ed buttons;
+  config — Warthog validates on the S3-Zero policy and round-trips through the
+  codec and a frame, forbidden pins for every chain pin, and the Warthog config
+  on the engine against a verbatim model of `GripReader`
+  (`test/support/grip_reader_reference.h`) over 120k random ticks with
+  presses, bounces, glitches, unplug periods and stuck-high reads, plus 1-, 2-
+  and 4-byte chains: identical buttons and debounced bytes every tick.
+- **Hardware checks left for the end of the plan:** the §13 phase-2 exit
+  criterion (all 24 bits in `joy.cpl`, unplug releases everything); the
+  Warthog's VDD level on the S3-Zero (§14); finding the hat bits (§12). There's
+  no way to load the Warthog config before phase 3 (plugin) other than
+  temporarily making it the first-boot default in a local build.
 
 ## 14. Risks / notes
 

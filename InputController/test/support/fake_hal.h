@@ -1,7 +1,8 @@
 #pragma once
 
-// In-memory ie::Hal for native tests: pin levels and AS5600 registers are set
-// by the test, every hardware call is recorded.
+// In-memory ie::Hal for native tests: pin levels, AS5600 registers and the
+// bytes a shift chain clocks out are set by the test, every hardware call is
+// recorded.
 
 #include <stdint.h>
 #include <string.h>
@@ -24,6 +25,17 @@ class FakeHal : public ie::Hal {
     uint8_t agc[2] = {};
     uint8_t status[2] = {};
     int reads = 0;
+
+    // SPI host 0/1 (one per shift chain).
+    bool spi_up[2] = {};
+    uint8_t spi_sck[2] = {}, spi_miso[2] = {}, spi_cs[2] = {};
+    uint8_t chain[2][4] = {};       // what the next read clocks in, per host
+    uint32_t last_freq[2] = {};
+    uint8_t last_mode[2] = {};
+    uint32_t last_settle_us[2] = {};
+    uint8_t last_read_cs[2] = {};
+    size_t last_len[2] = {};
+    int spi_reads = 0;
 
     FakeHal() {
         for (int i = 0; i < 64; i++) level[i] = true;  // pulled up, released
@@ -67,6 +79,29 @@ class FakeHal : public ie::Hal {
             return true;
         }
         return false;
+    }
+    bool spi_begin(uint8_t host, uint8_t sck, uint8_t miso, uint8_t cs) override {
+        spi_up[host] = true;
+        spi_sck[host] = sck;
+        spi_miso[host] = miso;
+        spi_cs[host] = cs;
+        configured[sck] = configured[miso] = configured[cs] = true;
+        return true;
+    }
+    void spi_end(uint8_t host) override {
+        if (!spi_up[host]) return;
+        spi_up[host] = false;
+        configured[spi_sck[host]] = configured[spi_miso[host]] = configured[spi_cs[host]] = false;
+    }
+    void spi_read(uint8_t host, uint8_t cs, uint32_t freq_hz, uint8_t mode, uint32_t settle_us, uint8_t *out,
+                  size_t len) override {
+        spi_reads++;
+        last_freq[host] = freq_hz;
+        last_mode[host] = mode;
+        last_settle_us[host] = settle_us;
+        last_read_cs[host] = cs;
+        last_len[host] = len;
+        for (size_t i = 0; i < len; i++) out[i] = spi_up[host] ? chain[host][i] : 0;
     }
 };
 
