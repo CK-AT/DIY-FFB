@@ -191,9 +191,8 @@ USB is the only way in. A config is not allowed to break it.
 **New file `proto/diy_input_controller.proto`**, not part of `diy_ffb_protocol.proto`.
 Why separate, and how the FFB side can still carry it later: §10. Framing is
 unchanged: COBS + CRC16-Modbus + 0x00 delimiter.
-- **Firmware:** reuse PacketSerial and FastCRC, as in
-  [SerialManager](../../ESP32/include/SerialManager.h) and
-  [MessageTools.cpp](../../ESP32/src/MessageTools.cpp).
+- **Firmware:** `DiyFraming` (`FrameStream` + `check_crc`/`append_crc`), the
+  same library the FFB [SerialManager](../../ESP32/src/SerialManager.cpp) uses.
 - **Plugin:** `ProtobufSerial<InputControllerMessage>`.
 - **C# namespace:** set `option csharp_namespace` so generated types can't clash
   with the FFB protocol.
@@ -347,7 +346,7 @@ What's already duplicated or near-duplicate between the two firmwares:
   subtle bugs have been (the .NET COBS encoder corrupted every frame ≥ 255 bytes;
   Windows naming the device "TinyUSB HID"). Two copies drift.
 - Phase 5 becomes "link the library" instead of "port again".
-- One version of nanopb, PacketSerial and FastCRC across both.
+- One framing implementation (and one nanopb version) across both.
 
 **Cons / costs**
 - **One platform only.** Both firmwares build on arduino-esp32 3.3.12 (the FFB
@@ -415,7 +414,7 @@ Ship these as JSON in the plugin and one compiled-in default in the firmware:
 
 | Phase | Scope | Exit criterion |
 |---|---|---|
-| **0** | Shared firmware libs (§10.2): extract `DiyFraming` and `DiyUsb` from the FFB firmware, switch the FFB main env to them | FFB firmware behaves unchanged on PCB 13 (protocol, HID name, 1200 bps flash) |
+| **0** ✅ | Shared firmware libs (§10.2): extract `DiyFraming` and `DiyUsb` from the FFB firmware, switch the FFB main env to them | FFB firmware behaves unchanged on PCB 13 (protocol, HID name, 1200 bps flash). **Done 2026-12-17, compile + native tests only** (`test_framing_native`: CRC check value, COBS vectors, 1–1600 B round trips, overflow/truncation); hardware check deferred to the end of the plan. `DiyFraming` has its own COBS (PacketSerial and FastCRC dropped): its decoder never delivers empty, overflowed or truncated frames, which PacketSerial did |
 | **1** | Rename `GripController/` → `InputController/`. Firmware core: element engine (DigitalPin, As5600, AxisProc, ThresholdButton, ButtonMap, HatMap), fixed 128/2/8 descriptor, `diy_input_controller.proto`, NVS storage + validation + safe mode, runtime identity, migration from the `grip` namespace, built-in MD500 default | MD500 grip flashed with keep-config behaves exactly as before (same buttons, axis, threshold, calibration kept); a corrupt config forces safe mode with USB alive; a 1200 bps re-flash works from safe mode |
 | **2** | ShiftRegChain (port of `GripReader`) + Warthog config on a dedicated S3-Zero | all 24 bits and both hats correct in `joy.cpl`; disconnecting the grip releases all buttons |
 | **3** | Plugin: scanner range + serial tracking, `InputControllerConnection`, minimal tab (info, identity, JSON import/export, live view, calibration commands), backups | change PID + name from the plugin → device re-enumerates, plugin finds it again by serial, config intact |

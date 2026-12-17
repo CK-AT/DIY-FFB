@@ -1,0 +1,8 @@
+{
+  "name": "DiyUsb",
+  "version": "1.0.0",
+  "description": "Native USB composite HID + CDC for the DIY-FFB firmwares: runtime identity, product-named interfaces, 1200 baud bootloader entry. ESP32-S3, arduino-esp32 3.3.x.",
+  "license": "CC-BY-NC-SA-4.0",
+  "frameworks": "arduino",
+  "platforms": "espressif32"
+}

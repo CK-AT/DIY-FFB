@@ -1,0 +1,8 @@
+{
+  "name": "DiyFraming",
+  "version": "1.0.0",
+  "description": "COBS + CRC16-Modbus framing shared by the DIY-FFB firmwares (see SimHubPlugin/FrameSerial.cs for the host side).",
+  "license": "CC-BY-NC-SA-4.0",
+  "frameworks": "*",
+  "platforms": "*"
+}

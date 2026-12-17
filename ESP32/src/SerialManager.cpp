@@ -10,19 +10,21 @@ constexpr uint32_t k_serial_overflow_log_interval_us = 500000;
 uint32_t ti_last_overflow_log = 0;
 }  // namespace
 
-static ICommChannel::OnGatewayPayload _on_host_payload;
-
-static void _on_gateway_payload_wrapper(const uint8_t *data, size_t len) {
-    _on_host_payload(data, len);
+void SerialManager::on_frame(void *ctx, const uint8_t *data, size_t len) {
+    auto *self = static_cast<SerialManager *>(ctx);
+    if (self->_on_host_payload) self->_on_host_payload(data, len);
 }
 
 void SerialManager::process(void) {
-    packet_serial.update();
-    if (packet_serial.overflow()) {
+    frame_stream.poll();
+    uint32_t overflows = frame_stream.overflow_count();
+    if (overflows != _overflows_logged) {
         uint32_t now = micros();
         if ((now - ti_last_overflow_log) > k_serial_overflow_log_interval_us) {
             ti_last_overflow_log = now;
-            LogOutput::printf("SerialManager: RX packet overflow (buffer %u)", (unsigned)kSerialRxBufferSize);
+            _overflows_logged = overflows;
+            LogOutput::printf("SerialManager: RX frame overflow (buffer %u, %u total)", (unsigned)kSerialRxBufferSize,
+                              (unsigned)overflows);
         }
     }
 }
@@ -31,12 +33,7 @@ bool SerialManager::setup(Stream *serial, CommManager *comm_manager, ICommChanne
     this->comm_manager = comm_manager;
     _on_host_payload = on_host_payload;
     state_message.which_payload = Message_axis_state_tag;
-    packet_serial.setStream(serial);
-    packet_serial.setPacketHandler(_on_gateway_payload_wrapper);
-    // send some zero bytes to ensure proper COBS sync on the first message
-    serial->print("\x00\x00\x00");
-    _sem_write = xSemaphoreCreateMutex();
-    if (!_sem_write) {
+    if (!frame_stream.begin(serial, on_frame, this)) {
         LogOutput::printf("SerialManager: failed to create write semaphore");
         return false;
     }
@@ -50,12 +47,7 @@ void SerialManager::update_force_and_position(float &f_contact_point, float &x_c
 }
 
 bool SerialManager::send_message_to_host(const Message &message, const uint8_t *raw_data, uint32_t len_raw_data) {
-    if (_sem_write && xSemaphoreTake(_sem_write, (TickType_t)2)) {
-        packet_serial.send(raw_data, len_raw_data);
-        xSemaphoreGive(_sem_write);
-        return true;
-    }
-    return false;
+    return frame_stream.send(raw_data, len_raw_data, (TickType_t)2);
 }
 
 // void CANManager::send_ping_frame(uint32_t now) {

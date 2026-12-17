@@ -3,7 +3,7 @@
 #include <MessageTools.h>
 #include "CommManager.fwd.h"
 #include "SerialManager.fwd.h"
-#include <PacketSerial.h>
+#include <DiyFrameStream.h>
 #include "ICommChannel.h"
 
 class SerialManager {
@@ -26,10 +26,12 @@ class SerialManager {
         /* Axis related */
         float _f_contact_point = 0.0f;
         float _x_contact_point = 0.0f;
+        // Largest frame (protobuf + CRC) in either direction; Message_size is 987.
         static constexpr size_t kSerialRxBufferSize = 1024;
-        using PacketSerialLarge = PacketSerial_<COBS, 0, kSerialRxBufferSize>;
-        PacketSerialLarge packet_serial;
+        DiyFraming::FrameStreamWithBuffers<kSerialRxBufferSize> frame_stream;
+        ICommChannel::OnGatewayPayload _on_host_payload;
+        uint32_t _overflows_logged = 0;
+        static void on_frame(void *ctx, const uint8_t *data, size_t len);
         Message state_message = Message_init_default;
         CommManager *comm_manager;
-        SemaphoreHandle_t _sem_write = xSemaphoreCreateMutex();
 };

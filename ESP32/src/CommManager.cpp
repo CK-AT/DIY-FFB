@@ -1,6 +1,7 @@
 #include <CANManager.h>
 #include <CommManager.h>
 #include <ConfigManager.h>
+#include <DiyUsb.h>
 #include <Esp.h>
 #include <Joystick_ESP32S2.h>
 #include <LogOutput.h>
@@ -114,17 +115,15 @@ void CommManager::setup_joystick() {
     // Unique PID per device so the OS distinguishes them reliably.
     // Gateway N: 0x8210 + N  (gateway 1 = 0x8211 for backward compat)
     // Axis N:    0x8220 + N
-    USB.VID(0x303b);
+    uint16_t pid;
     if (_is_gateway) {
-        USB.PID(0x8210 + get_gateway_id());
+        pid = 0x8210 + get_gateway_id();
         snprintf(_usb_product_name, sizeof(_usb_product_name) - 1, "DIY-FFB-Gateway-%d", get_gateway_id());
     } else {
-        USB.PID(0x8220 + get_axis_id());
+        pid = 0x8220 + get_axis_id();
         snprintf(_usb_product_name, sizeof(_usb_product_name) - 1, "DIY-FFB-Axis-%d", get_axis_id());
     }
-    USB.productName(_usb_product_name);
-    USB.manufacturerName("OpenSource");
-    USB.begin();
+    DiyUsb::start(0x303b, pid, _usb_product_name, "OpenSource");
     switch_joystick_state(JOYSTICK_USB_UP);
 }
 

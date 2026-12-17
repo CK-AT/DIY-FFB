@@ -107,120 +107,9 @@ static Servo::HomingDirection to_homing_direction(const AxisConfig *axis_cfg) {
     return Servo::HomingDirection::Negative;
 }
 
-// The protocol runs on our own USB CDC instance. That only works if the core has
-// NOT already started USB from app_main: with CDC-on-boot there would be two CDC
-// interfaces (the core's USBSerial plus ours) and the identity would be frozen.
-#if ARDUINO_USB_CDC_ON_BOOT
-    #error "The protocol needs ARDUINO_USB_CDC_ON_BOOT=0 (see platformio.ini)"
-#endif
-
-#include <USB.h>
-#include <USBCDC.h>
-// usb_persist_restart() / RESTART_BOOTLOADER; not pulled in by USBCDC.h.
-#include "esp32-hal-tinyusb.h"
-#include "esp_mac.h"
-
-#ifndef TUSB_DESC_STRING
-    #define TUSB_DESC_STRING 0x03
-#endif
-
-// Replaces the core's weak tud_descriptor_string_cb (esp32-hal-tinyusb.c).
-//
-// This is a composite device (bDeviceClass 0xEF + IAD), so Windows creates a
-// child devnode per function and names each one from its INTERFACE string, not
-// from iProduct. The joystick therefore enumerated as "TinyUSB HID"; the correct
-// name only ever appeared on machines still caching it from the older,
-// non-composite HID-only firmware (cached under the usbflags registry key).
-//
-// The core's string table is static, so a single entry cannot be patched -- the
-// whole callback has to be supplied. Indices 0..3 are the device-level strings
-// the HAL always allocates first; everything from 4 up is an interface or
-// configuration string (currently 4 = HID, 5 = CDC, 6 = configuration). They all
-// return the product name on purpose: it stays correct if the interface order
-// ever shifts, and it gives the CDC port a real name in Device Manager too.
-//
-// Index 3 reproduces the HAL's serial byte-for-byte -- lowercase hex of the eFuse
-// MAC. Windows keys the device instance on it, so any difference would look like
-// new hardware and lose the user's per-device settings.
-extern "C" uint16_t const *tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
-    (void)langid;
-    static uint16_t desc[127];
-    static char serial[13];
-    const char *str;
-
-    if (index == 0) {
-        desc[0] = (TUSB_DESC_STRING << 8) | 4;
-        desc[1] = 0x0409;  // English (United States)
-        return desc;
-    }
-
-    switch (index) {
-        case 1:
-            str = USB.manufacturerName();
-            break;
-        case 2:
-            str = USB.productName();
-            break;
-        case 3:
-            if (serial[0] == '\0') {
-                static const char hex[] = "0123456789abcdef";
-                uint8_t mac[6] = {};
-                esp_efuse_mac_get_default(mac);
-                char *out = serial;
-                for (uint8_t i = 0; i < sizeof(mac); i++) {
-                    *out++ = hex[mac[i] >> 4];
-                    *out++ = hex[mac[i] & 0x0f];
-                }
-                *out = '\0';
-            }
-            str = serial;
-            break;
-        default:
-            // Interface + configuration strings: this is the whole point.
-            str = USB.productName();
-            break;
-    }
-
-    if (str == nullptr || *str == '\0') return nullptr;
-
-    uint8_t chr_count = strlen(str);
-    if (chr_count > 126) chr_count = 126;
-    for (uint8_t i = 0; i < chr_count; i++) {
-        desc[1 + i] = (uint16_t)str[i];
-    }
-    desc[0] = (TUSB_DESC_STRING << 8) | (2 * chr_count + 2);
-    return desc;
-}
-// Constructing USBCDC is what enables the CDC interface, making this a composite
-// HID + CDC device, so the instance must exist before CommManager::setup_joystick()
-// calls USB.begin(). A global is right here because this build always wants CDC;
-// GripController heap-allocates its equivalent only in cal mode, precisely to keep
-// its normal boot non-composite.
-static USBCDC usb_cdc;
-
-// Re-implements ONLY the useful half of USBCDC's built-in reboot behaviour.
-//
-// The core gates two separate triggers behind the same reboot_enable flag:
-//   1. _onLineState() watches a DTR/RTS sequence
-//        (!dtr,rts) -> (dtr,rts) -> (dtr,!rts) -> (!dtr,!rts)
-//      and drops into the bootloader at the end of it. An ordinary host opening
-//      and closing the port can walk exactly that sequence, so starting or
-//      stopping SimHub -- or any connect/disconnect on the VCP -- sent the board
-//      into boot mode. Unusable.
-//   2. _onLineCoding() reboots on a line-coding change to 1200 baud. That is the
-//      esptool / "1200bps touch" convention and the only way to get this board
-//      into download mode once the app owns the USB PHY (USB-Serial-JTAG is not
-//      enumerated then).
-//
-// enableReboot(false) disables both, so trigger 2 is reinstated here: with the
-// flag off the core still posts LINE_CODING_EVENT for a 1200 baud open, and we
-// act on it ourselves.
-static void on_cdc_line_coding(void *, esp_event_base_t, int32_t, void *event_data) {
-    auto *data = static_cast<arduino_usb_cdc_event_data_t *>(event_data);
-    if (data != nullptr && data->line_coding.bit_rate == 1200) {
-        usb_persist_restart(RESTART_BOOTLOADER);
-    }
-}
+// Native USB (composite HID + CDC, runtime identity, 1200 baud bootloader entry)
+// lives in the shared DiyUsb library (firmware_libs/DiyUsb).
+#include <DiyUsb.h>
 
 /**********************************************************************************************/
 /**********************************************************************************************/
@@ -435,7 +324,7 @@ void setup() {
     // which this port no longer carries.
     Serial.begin(115200);
 
-    // The protocol runs on usb_cdc. It is brought up here, but USB.begin() is
+    // The protocol runs on the DiyUsb CDC port. It is brought up here, but USB.begin() is
     // deliberately NOT called yet -- that happens in CommManager::setup_joystick(),
     // once the config manager knows whether this board is a gateway or an axis,
     // because the VID/PID/product name derive from that ID and ESPUSB's setters
@@ -446,19 +335,9 @@ void setup() {
     // the identity at the compile-time defaults -- every board then enumerates as
     // gateway 1 / "DiyFfbPedal" regardless of its configured ID.
     //
-    // setTxTimeoutMs(0): with a host connected but not draining, USBCDC::write
-    // busy-spins up to tx_timeout_ms (250 ms default) while SerialManagerTask
-    // holds the write mutex. Non-blocking turns a stalled host into a dropped
-    // frame instead of a 250 ms hitch. An unopened port is already safe -- write()
-    // bails on !tud_cdc_n_connected, which tracks the host's DTR line.
-    usb_cdc.setTxTimeoutMs(0);
-    usb_cdc.setRxBufferSize(1024);  // match SerialManager::kSerialRxBufferSize
-    usb_cdc.setTimeout(5);
-    // Order matters: disable the built-in triggers, then register our own 1200
-    // baud handler, before begin() brings the interface up.
-    usb_cdc.enableReboot(false);
-    usb_cdc.onEvent(ARDUINO_USB_CDC_LINE_CODING_EVENT, on_cdc_line_coding);
-    usb_cdc.begin();
+    // DiyUsb::begin_cdc: non-blocking TX, the core's DTR/RTS reboot trigger off,
+    // 1200 baud -> ROM bootloader. RX buffer matches SerialManager's frame size.
+    DiyUsb::begin_cdc(1024, 5);
 
     // OTA boot diagnostic: which slot booted, its rollback state, and why we last
     // reset. A freshly-OTA'd image that got rolled back shows up here as the OLD
@@ -496,7 +375,7 @@ void setup() {
 
     // The protocol runs on the USB CDC interface; Serial stays on UART0 (CH343)
     // as the diagnostic console. Writes before USB.begin() simply return 0.
-    Stream *protocol_stream = &usb_cdc;
+    Stream *protocol_stream = &DiyUsb::cdc();
 
 #ifdef HAS_GRIP_SPI
     static GripReader gripReader;
