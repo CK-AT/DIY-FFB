@@ -4,10 +4,11 @@
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
              xmlns:styles="clr-namespace:SimHub.Plugins.Styles;assembly=SimHub.Plugins"
+             xmlns:local="clr-namespace:DiyFfb.InputControllers"
              mc:Ignorable="d" d:DesignWidth="800" d:DesignHeight="900"
              IsVisibleChanged="OnIsVisibleChanged"
              FontFamily="Arial" FontSize="11" Foreground="#FFE0E0E0">
-    <!-- Plan 30 phase 3: minimal Input Controllers tab. The element editor is phase 4. -->
+    <!-- Plan 30 phases 3-4: Input Controllers tab. The element editor is its own control (InputElementEditor). -->
     <UserControl.Resources>
         <Style x:Key="SectionTitle" TargetType="TextBlock">
             <Setter Property="FontFamily" Value="Arial Black"/>
@@ -79,32 +80,15 @@
                     </StackPanel>
                 </Border>
 
-                <!-- Identity -->
-                <Border Style="{StaticResource Panel}">
-                    <StackPanel>
-                        <TextBlock Text="USB IDENTITY" Style="{StaticResource SectionTitle}"/>
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="Product name" VerticalAlignment="Center" Width="75"/>
-                            <TextBox x:Name="TextBox_ProductName" Width="250" Height="22" MaxLength="48" VerticalContentAlignment="Center"/>
-                            <TextBlock Text="PID" VerticalAlignment="Center" Margin="12,0,6,0"/>
-                            <TextBox x:Name="TextBox_Pid" Width="60" Height="22" MaxLength="6" VerticalContentAlignment="Center"/>
-                            <styles:SHButtonPrimary x:Name="btn_apply_identity" Content="Apply identity" Click="btn_apply_identity_Click"
-                                                    Height="24" MinHeight="20" Padding="10,0,10,0" FontFamily="Arial" FontSize="10" VerticalContentAlignment="Center" Margin="10,0,0,0"/>
-                        </StackPanel>
-                        <TextBlock Foreground="#FFFFB040" FontSize="10" TextWrapping="Wrap" Margin="0,6,0,0"
-                                   Text="A new name or PID makes the controller restart as a new USB device: it gets a new COM port and a new joystick instance, and games lose their bindings for it. Windows also remembers the name per PID, so give each controller its own PID (0x8230-0x823F)."/>
-                    </StackPanel>
-                </Border>
-
                 <!-- Config -->
                 <Border Style="{StaticResource Panel}">
                     <StackPanel>
                         <TextBlock Text="CONFIGURATION" Style="{StaticResource SectionTitle}"/>
                         <WrapPanel>
                             <styles:SHButtonPrimary x:Name="btn_export_json" Content="Export JSON" Click="btn_export_json_Click" Height="24" MinHeight="20" Padding="10,0,10,0" FontFamily="Arial" FontSize="10" VerticalContentAlignment="Center" Margin="0,0,6,4"
-                                                    ToolTip="Save the config read from the device as JSON."/>
+                                                    ToolTip="Save the editor's config as JSON (with unapplied edits, if any)."/>
                             <styles:SHButtonPrimary x:Name="btn_import_json" Content="Import JSON" Click="btn_import_json_Click" Height="24" MinHeight="20" Padding="10,0,10,0" FontFamily="Arial" FontSize="10" VerticalContentAlignment="Center" Margin="0,0,6,4"
-                                                    ToolTip="Send a JSON config to the device. The device validates it and keeps its old config if it's rejected."/>
+                                                    ToolTip="Load a JSON config into the element editor. Check it there, then Apply."/>
                             <styles:SHButtonPrimary x:Name="btn_restore_backup" Content="Restore backup" Click="btn_restore_backup_Click" Height="24" MinHeight="20" Padding="10,0,10,0" FontFamily="Arial" FontSize="10" VerticalContentAlignment="Center" Margin="0,0,6,4"
                                                     ToolTip="Send the last config the plugin read from this board (by USB serial number)."/>
                             <styles:SHButtonPrimary x:Name="btn_reload" Content="Reload" Click="btn_reload_Click" Height="24" MinHeight="20" Padding="10,0,10,0" FontFamily="Arial" FontSize="10" VerticalContentAlignment="Center" Margin="0,0,6,4"
@@ -115,6 +99,14 @@
                         </WrapPanel>
                         <TextBlock x:Name="Text_Backup" Style="{StaticResource Hint}" Margin="0,2,0,0"/>
                         <TextBlock x:Name="Text_Result" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Element editor (phase 4): identity + elements, edited as a working copy -->
+                <Border Style="{StaticResource Panel}">
+                    <StackPanel>
+                        <TextBlock Text="ELEMENTS" Style="{StaticResource SectionTitle}"/>
+                        <local:InputElementEditor x:Name="Editor"/>
                     </StackPanel>
                 </Border>
 

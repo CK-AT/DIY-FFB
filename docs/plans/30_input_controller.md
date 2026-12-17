@@ -439,7 +439,7 @@ Ship these as JSON in the plugin and one compiled-in default in the firmware:
 | **1** ✅ | Rename `GripController/` → `InputController/`. Firmware core: element engine (DigitalPin, As5600, AxisProc, ThresholdButton, ButtonMap, HatMap), fixed 128/2/8 descriptor, `diy_input_controller.proto`, NVS storage + validation + safe mode, runtime identity, migration from the `grip` namespace, built-in MD500 default | MD500 grip flashed with keep-config behaves exactly as before (same buttons, axis, threshold, calibration kept); a corrupt config forces safe mode with USB alive; a 1200 bps re-flash works from safe mode. **Done 2026-12-17, compile + native tests only; hardware test deferred to the end of the plan.** Deviations: §13.1 |
 | **2** ✅ | ShiftRegChain (port of `GripReader`) + Warthog config on a dedicated S3-Zero | all 24 bits and both hats correct in `joy.cpl`; disconnecting the grip releases all buttons. **Done 2026-12-17, compile + native tests only; hardware test deferred to the end of the plan.** Hats not mapped yet (§12). Deviations: §13.2 |
 | **3** ✅ | Plugin: scanner range + serial tracking, `InputControllerConnection`, minimal tab (info, identity, JSON import/export, live view, calibration commands), backups | change PID + name from the plugin → device re-enumerates, plugin finds it again by serial, config intact. **Done 2026-12-17, build only** (plus a scratch harness: max-size config frame and JSON round trips, CfgMgr serial lookup on other USB devices); hardware test deferred to the end of the plan. Deviations: §13.3 |
-| **4** | Full element editor UI with pin/conflict checks | build the MD500 config from scratch in the UI without touching JSON |
+| **4** ✅ | Full element editor UI with pin/conflict checks | build the MD500 config from scratch in the UI without touching JSON. **Done 2026-12-17, build only** (plus scratch harnesses: client validation diffed against the firmware validator, templates against `DefaultConfig.cpp`, and the MD500-from-scratch clicks replayed on the real control); hardware test deferred to the end of the plan. Deviations: §13.4 |
 | **5** (opt.) | FFB gateway links `InputElements` in place of `HAS_GRIP_SPI`; FFB proto imports the input config (§10.1) | PCB 13 HOTAS unchanged in behaviour, now configured from the plugin |
 | **later** | ADC, encoders, toggle/pulse, shift layers, more sensors, I2C mux | — |
 
@@ -620,6 +620,79 @@ Where the implementation differs from or adds to the text above:
   that Windows uses our MAC serial as the instance id (otherwise matching falls
   back to the COM name until info arrives); stream + keep-alive under a real
   device; flashing a controller while the tab is open.
+
+### 13.4 Phase 4 notes and deviations
+
+- **Files:** `SimHubPlugin/InputControllers/` — `InputElementEditor.xaml` (+ `.xaml.cs`:
+  working copy, validation, status, live values; `.Rows.cs`: sections, rows,
+  pickers, add defaults), `InputControllerConfigValidator` (client mirror of
+  `ie::validate`, no WPF/serial dependencies), `InputControllerTemplates`. The
+  editor is one panel ("ELEMENTS") of the existing tab.
+- **Working copy:** the editor edits a clone of the device's config. Dirty =
+  protobuf value inequality with the config the device last reported, so an
+  accepted Apply (the connection re-reads the config) makes it clean without
+  extra bookkeeping. A new device config replaces a clean copy; with edits the
+  copy is kept and a notice says the device changed (e.g. Save calibration).
+  A device rejection is shown in the editor too. Switching to another board asks
+  before discarding; leaving the tab with edits shows a reminder with "go back"
+  (the edits survive tab switches, not a SimHub restart).
+- **Identity moved into the editor:** it is part of the config (§5.1), so the
+  phase-3 "Apply identity" button is gone; name/PID are edited in the working
+  copy and sent with Apply through the same confirmation, which names an
+  identity change. Templates ask whether to take the example's identity.
+- **Import JSON loads into the editor** (checked there, sent with Apply) instead
+  of sending at once; Export saves the working copy (= the device's config when
+  clean, a draft otherwise). Restore backup still sends directly (recovery path).
+- **Client validation** mirrors `InputElementsValidate.cpp`: same checks, order,
+  field paths and error codes; it collects every issue instead of stopping, and
+  its first issue is the firmware's verdict. Board knowledge comes from
+  `InputControllerInfo.limits` (allowed pins, counts, PID range, name length);
+  until info arrives any GPIO 0–63 passes and Apply is disabled. Known
+  differences: an over-long list or a product name over 48 bytes fails to
+  *decode* on the device (`DECODE_FAILED`, nanopb limits), the client reports
+  `TOO_MANY` / `IDENTITY_INVALID`.
+- **Firmware rules worth knowing** (mirrored, not changed):
+  - an invalid `deadzone_high` is reported as `deadzone_low` (one check for both;
+    the editor highlights both boxes);
+  - with a duplicate id the element *later in the search order* (pins, chains,
+    AS5600, AxisProcs) is named, not the later one in the file: a chain with an
+    AS5600's id names `as5600[0].id`;
+  - a present `ChannelRef` with `source = 0` is "not a digital input", an absent
+    one is "channel missing"; the editor's "none" is absent;
+  - the I2C `bus` range uses the compile-time `kMaxI2cBuses`, the AS5600 check
+    too; `limits.max_i2c_buses` reports the same value today.
+- **Pickers:** pins list the allowed pins annotated with their user ("GPIO 8 ·
+  Pin #1"; red if not usable or used twice); buttons/axes/hats list every slot
+  with its writers; sources list elements by id and name, bits the source's
+  channels. Values the config holds that aren't valid (imported files) are
+  appended and flagged so they can be seen and fixed. Colours show in the open
+  dropdown only (the lists are shared, so a row's own pin counts as "used"); a
+  wrong selection gets a red field border and an inline error under the row.
+- **Edits:** every keystroke updates the model and re-validates (no rebuild, so
+  focus stays); text that doesn't parse blocks Apply. Renaming an id updates
+  references to it when the box loses focus, if the old id is gone and the new
+  one unique. "+ Add" picks a new id and free pins/slots (button map: the next
+  unmapped channel → the next free button), so the MD500 is mostly clicks.
+  There is no reordering: a chain's list index is its SPI controller, swap by
+  removing and re-adding.
+- **Live values** next to rows come from the tab's state sample and show only
+  while a row equals the device's element at the same index (the state is
+  indexed by the running config).
+- **Templates:** C# copies of `defaults::md500_collective()` and
+  `warthog_grip()` (a C++ nanopb struct and a C# protobuf object can't share a
+  source at build time). The scratch harness compiles `DefaultConfig.cpp`
+  natively against a stand-in nanopb header and compares both configs field by
+  field (identical), and runs the C# validator and the natively compiled
+  `InputElementsValidate.cpp` on the 113 cases of the native validation tests
+  plus 40,000 random/mutated configs: identical first error and field for all.
+- **Exit criterion, replayed on the real control off-screen:** empty config →
+  identity → Add I2C bus → 4 × Add pin (GPIO 8–11) → Add AS5600 (id 10) → Add
+  axis (id 20) → 4 × Add button map → Add threshold equals
+  `InputControllerTemplates.Md500Collective()` with no issues.
+- **Hardware / visual checks left for the end of the plan:** the editor in
+  SimHub's theme (combo colours, the plain `+ Add`/`✕` buttons, row wrapping in
+  the 810 px tab); Apply → accept → clean round trip and a rejection on a real
+  board; live values next to rows; the tab-leave reminder.
 
 ## 14. Risks / notes
 

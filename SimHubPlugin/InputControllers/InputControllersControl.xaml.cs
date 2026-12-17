@@ -17,8 +17,10 @@ using Google.Protobuf;
 namespace DiyFfb.InputControllers
 {
     /// <summary>
-    /// "Input Controllers" tab (Plan 30 §8, phase 3): device list, info, identity,
-    /// JSON import/export, backup restore, calibration commands and a live view.
+    /// "Input Controllers" tab (Plan 30 §8, phases 3-4): device list, info,
+    /// JSON import/export, backup restore, calibration commands, a live view and
+    /// the element editor (<see cref="InputElementEditor"/>, which also holds the
+    /// USB identity: it is part of the config).
     ///
     /// Threading: nothing here is called from serial threads. One DispatcherTimer
     /// (Input priority) runs only while the tab is visible; it polls the
@@ -55,7 +57,6 @@ namespace DiyFfb.InputControllers
         private InputControllerConnection selected;
         private int seenVersion = -1;
         private long logSeq;
-        private string identityShownFor;
         private string liveLayoutKey;
         private InputControllerConfig comboConfig;
 
@@ -73,6 +74,7 @@ namespace DiyFfb.InputControllers
             List_Log.ItemsSource = logItems;
             BuildButtonGrid();
             BuildAxes();
+            Editor.ApplyRequested += config => SendConfig(config, "Apply edited config");
 
             timer = new DispatcherTimer(DispatcherPriority.Input) { Interval = TimeSpan.FromMilliseconds(RefreshMs) };
             timer.Tick += (s, e) => OnTick();
@@ -183,11 +185,29 @@ namespace DiyFfb.InputControllers
             }
         }
 
+        private bool revertingSelection;
+
         private void List_Devices_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
             var next = (List_Devices.SelectedItem as DeviceItem)?.Connection;
-            if (ReferenceEquals(next, selected))
+            if (ReferenceEquals(next, selected) || revertingSelection)
             {
+                return;
+            }
+            // Another board (not the same board found again under a new
+            // connection): its config would replace the editor's working copy.
+            bool otherBoard = selected != null && next != null && (selected.Serial == null || selected.Serial != next.Serial);
+            if (otherBoard && !Editor.ConfirmDiscard($"Switching to {next.DisplayName}"))
+            {
+                revertingSelection = true;
+                try
+                {
+                    List_Devices.SelectedItem = devices.FirstOrDefault(d => ReferenceEquals(d.Connection, selected));
+                }
+                finally
+                {
+                    revertingSelection = false;
+                }
                 return;
             }
             selected?.StopStream();
@@ -195,7 +215,6 @@ namespace DiyFfb.InputControllers
             seenVersion = -1;
             logSeq = 0;
             logItems.Clear();
-            identityShownFor = null;
             liveLayoutKey = null;
             comboConfig = null;
             ClearLive();
@@ -231,11 +250,10 @@ namespace DiyFfb.InputControllers
         {
             InputControllerConnection c = selected;
             bool online = c != null && c.LinkState == InputControllerLinkState.Online;
-            bool haveConfig = online && c.Config != null;
 
-            btn_apply_identity.IsEnabled = haveConfig;
-            btn_export_json.IsEnabled = c?.Config != null;
-            btn_import_json.IsEnabled = online;
+            Editor.ShowDevice(c);
+            btn_export_json.IsEnabled = Editor.WorkingCopy != null || c?.Config != null;
+            btn_import_json.IsEnabled = c != null;
             btn_restore_backup.IsEnabled = online && Manager?.Backups?.Get(c.Serial) != null;
             btn_reload.IsEnabled = online;
             btn_clear_config.IsEnabled = online;
@@ -266,7 +284,7 @@ namespace DiyFfb.InputControllers
                     $"SAFE MODE: {SafeModeText(info.SafeModeReason)}" +
                     (string.IsNullOrEmpty(info.SafeModeDetail) ? "" : $" ({info.SafeModeDetail})") +
                     ". No configured inputs are running and the controller uses its default identity. " +
-                    "Fix the config (Import JSON / Restore backup) or Clear config to leave safe mode.";
+                    "Fix the config in the editor below (or Import JSON / Restore backup) and Apply, or Clear config to leave safe mode.";
             }
             else
             {
@@ -274,7 +292,6 @@ namespace DiyFfb.InputControllers
             }
 
             Text_Info.Text = BuildInfoText(c, info);
-            UpdateIdentityEditor(c, config, info);
             UpdateAxisProcCombo(config);
             btn_reset_calibration.IsEnabled = online && Combo_AxisProc.Items.Count > 0;
 
@@ -327,25 +344,6 @@ namespace DiyFfb.InputControllers
                 sb.Append($"GPIOs       {string.Join(" ", l.AllowedPins)}");
             }
             return sb.ToString().TrimEnd();
-        }
-
-        private void UpdateIdentityEditor(InputControllerConnection c, InputControllerConfig config, InputControllerInfo info)
-        {
-            InputControllerIdentity id = config?.Identity ?? info?.ActiveIdentity;
-            string key = id == null ? null : $"{c.Serial}|{id.ProductName}|{id.Pid}";
-            // Don't overwrite what the user is typing; refill when the device's
-            // identity (or the selected device) changes.
-            if (key == identityShownFor || TextBox_ProductName.IsKeyboardFocusWithin || TextBox_Pid.IsKeyboardFocusWithin)
-            {
-                return;
-            }
-            identityShownFor = key;
-            TextBox_ProductName.Text = id?.ProductName ?? "";
-            TextBox_Pid.Text = id == null ? "" : $"0x{id.Pid:X4}";
-            if (info?.Limits != null && info.Limits.ProductNameMaxLen > 0)
-            {
-                TextBox_ProductName.MaxLength = (int)info.Limits.ProductNameMaxLen;
-            }
         }
 
         private void UpdateAxisProcCombo(InputControllerConfig config)
@@ -436,56 +434,12 @@ namespace DiyFfb.InputControllers
             }
         }
 
-        private void btn_apply_identity_Click(object sender, RoutedEventArgs e)
-        {
-            InputControllerConnection c = selected;
-            if (c?.Config == null)
-            {
-                return;
-            }
-            InputControllerLimits limits = c.Info?.Limits;
-            uint pidMin = limits != null && limits.PidMin != 0 ? limits.PidMin : UsbPort.InputControllerPidMin;
-            uint pidMax = limits != null && limits.PidMax != 0 ? limits.PidMax : UsbPort.InputControllerPidMax;
-            int maxLen = limits != null && limits.ProductNameMaxLen != 0 ? (int)limits.ProductNameMaxLen : 48;
-
-            string name = TextBox_ProductName.Text ?? "";
-            if (name.Length < 1 || name.Length > maxLen || name.Any(ch => ch < 0x20 || ch > 0x7E))
-            {
-                // The firmware widens the name to UTF-16 one byte at a time (Plan 30 §5.1).
-                Notice($"Product name: 1-{maxLen} printable ASCII characters.", error: true);
-                return;
-            }
-            if (!TryParsePid(TextBox_Pid.Text, out uint pid) || pid < pidMin || pid > pidMax)
-            {
-                Notice($"PID: a hex value from 0x{pidMin:X4} to 0x{pidMax:X4}.", error: true);
-                return;
-            }
-
-            InputControllerConfig config = c.Config.Clone();
-            if (config.Identity != null && config.Identity.ProductName == name && config.Identity.Pid == pid)
-            {
-                Notice("That is already the stored identity.");
-                return;
-            }
-            config.Identity = new InputControllerIdentity { ProductName = name, Pid = pid };
-            identityShownFor = null;
-            SendConfig(config, "Change identity");
-        }
-
-        private static bool TryParsePid(string text, out uint pid)
-        {
-            text = (text ?? "").Trim();
-            if (text.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
-            {
-                text = text.Substring(2);
-            }
-            return uint.TryParse(text, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out pid);
-        }
-
         private void btn_export_json_Click(object sender, RoutedEventArgs e)
         {
             InputControllerConnection c = selected;
-            InputControllerConfig config = c?.Config;
+            // The editor's copy: equal to the device's config unless there are
+            // edits, which can then be saved as a draft.
+            InputControllerConfig config = Editor.WorkingCopy ?? c?.Config;
             if (config == null)
             {
                 return;
@@ -513,6 +467,10 @@ namespace DiyFfb.InputControllers
 
         private void btn_import_json_Click(object sender, RoutedEventArgs e)
         {
+            if (!Editor.ConfirmDiscard("Importing a file"))
+            {
+                return;
+            }
             var dialog = new Microsoft.Win32.OpenFileDialog
             {
                 Filter = "Input controller config (*.json)|*.json|All files (*.*)|*.*",
@@ -534,7 +492,10 @@ namespace DiyFfb.InputControllers
                 Notice($"Can't read {Path.GetFileName(dialog.FileName)}: {ex.Message}", error: true);
                 return;
             }
-            SendConfig(config, $"Import {Path.GetFileName(dialog.FileName)}");
+            // Into the editor, not straight to the device: the file is checked
+            // against the board's rules there and sent with Apply.
+            Editor.LoadIntoEditor(config);
+            Notice($"{Path.GetFileName(dialog.FileName)} loaded into the element editor: check it there, then Apply.");
         }
 
         private void btn_restore_backup_Click(object sender, RoutedEventArgs e)
@@ -659,6 +620,7 @@ namespace DiyFfb.InputControllers
             Text_LiveElements.Text = "";
             Text_LiveStatus.Text = "";
             Text_Hats.Text = "";
+            Editor.ClearLive();
             for (int i = 0; i < buttonCells.Length; i++)
             {
                 buttonOn[i] = false;
@@ -764,6 +726,7 @@ namespace DiyFfb.InputControllers
 
             Text_LiveStatus.Text = $"uptime {st.UptimeMs / 1000} s" + (st.TickOverruns > 0 ? $", {st.TickOverruns} tick overruns" : "");
             Text_LiveElements.Text = config == null ? "(no config read yet)" : BuildElementsText(config, st);
+            Editor.ShowState(st, config);
 
             for (int i = 0; i < chainBitCells.Count; i++)
             {

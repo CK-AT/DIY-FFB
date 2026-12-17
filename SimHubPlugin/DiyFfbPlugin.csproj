@@ -296,6 +296,14 @@
     <Compile Include="Tools.cs" />
     <Compile Include="UsbDeviceScanner.cs" />
     <Compile Include="InputControllers\InputControllerBackupStore.cs" />
+    <Compile Include="InputControllers\InputControllerConfigValidator.cs" />
+    <Compile Include="InputControllers\InputControllerTemplates.cs" />
+    <Compile Include="InputControllers\InputElementEditor.Rows.cs">
+      <DependentUpon>InputElementEditor.xaml</DependentUpon>
+    </Compile>
+    <Compile Include="InputControllers\InputElementEditor.xaml.cs">
+      <DependentUpon>InputElementEditor.xaml</DependentUpon>
+    </Compile>
     <Compile Include="InputControllers\InputControllerConnection.cs" />
     <Compile Include="InputControllers\InputControllerManager.cs" />
     <Compile Include="InputControllers\InputControllersControl.xaml.cs">
@@ -444,6 +452,10 @@
     <Page Include="UsbFlashDialog.xaml">
       <Generator>MSBuild:Compile</Generator>
       <SubType>Designer</SubType>
+    </Page>
+    <Page Include="InputControllers\InputElementEditor.xaml">
+      <SubType>Designer</SubType>
+      <Generator>MSBuild:Compile</Generator>
     </Page>
     <Page Include="InputControllers\InputControllersControl.xaml">
       <Generator>MSBuild:Compile</Generator>
