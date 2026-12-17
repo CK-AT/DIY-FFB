@@ -1,0 +1,37 @@
+# nanopb limits for diy_input_controller.proto. Keep the counts in step with
+# firmware_libs/InputElements/src/InputElementsConfig.h (static_asserts in
+# InputController/src/ConfigCodec.cpp check that they match).
+
+# Enum values already carry the INPUT_CONTROLLER_ prefix (proto3 enum values are
+# file-global); nanopb's default would prefix the type name on top.
+diy_input_controller.proto                    long_names:false
+
+InputControllerIdentity.product_name          max_size:49
+
+InputControllerConfig.i2c_buses               max_count:2
+InputControllerConfig.digital_pins            max_count:24
+InputControllerConfig.as5600                  max_count:2
+InputControllerConfig.shift_chains            max_count:2
+InputControllerConfig.axis_procs              max_count:8
+InputControllerConfig.threshold_buttons       max_count:16
+InputControllerConfig.button_maps             max_count:128
+InputControllerConfig.hat_maps                max_count:2
+
+InputControllerLimits.allowed_pins            max_count:49
+
+InputControllerInfo.firmware_version          max_size:24
+InputControllerInfo.board                     max_size:49
+InputControllerInfo.serial                    max_size:13
+InputControllerInfo.safe_mode_detail          max_size:128
+
+InputControllerApplyResult.field              max_size:48
+InputControllerApplyResult.reason             max_size:96
+
+InputControllerState.shift_chain_bits         max_count:2
+InputControllerState.as5600                   max_count:2
+InputControllerState.axis_procs               max_count:8
+InputControllerState.buttons                  max_size:16
+InputControllerState.hats                     max_count:2
+InputControllerState.axes                     max_count:8
+
+InputControllerLog.text                       max_size:128

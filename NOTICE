@@ -30,7 +30,7 @@ CK-AT (https://github.com/CK-AT) and adds, among other things:
   - A node-based signal-processing graph engine in the SimHub plugin.
   - Tiered Hardware -> Profile -> User configuration with per-function overrides.
   - New subprojects not present upstream: XPlanePlugin/,
-    GripController/.
+    InputController/.
   - ESP32/ESP32-S3 firmware reworked with multi-axis CAN sync, A6 servo protocol
     work, sensorless homing and Wi-Fi OTA.
 

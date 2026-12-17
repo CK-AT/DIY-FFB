@@ -21,8 +21,8 @@ In this document "controller" means an InputController.
 
 - **Every new controller is a firmware fork today.** Wiring, button order, the
   virtual axis button, product name and PID are compile-time constants in
-  [GripConfig.h](../../GripController/include/GripConfig.h) and
-  [platformio.ini](../../GripController/platformio.ini).
+  `GripController/include/GripConfig.h` and `GripController/platformio.ini`
+  (both replaced in phase 1).
 - **The HOTAS grip is tied to an FFB board.** It works, but only through
   `GripReader` on PCB 13 configured as gateway 2
   ([GripReader.cpp](../../ESP32/src/GripReader.cpp),
@@ -105,9 +105,17 @@ at boot: **128 buttons, 2 hats, 8 axes**.
   shift bindings. Unused slots simply stay at rest.
 - **Library limits:** Joystick_ESP32S2 takes the button count as a constructor
   argument and supports at most 2 hats.
-- **Axes:** confirm in `joy.cpl` and DirectInput which axis set the library
-  exposes as 8 usable axes (X, Y, Z, Rx, Ry, Rz + two sliders/simulation
-  controls) before freezing the choice. Changing it later breaks bindings.
+- **Axes (from the library source, phase 1):** Joystick_ESP32S2 can emit at
+  most 11 16-bit axes: Generic Desktop **X, Y, Z, Rx, Ry, Rz** (usages
+  0x30–0x35) and Simulation Controls **Rudder, Throttle**, Accelerator, Brake,
+  Steering (0xBA, 0xBB, 0xC4, 0xC5, 0xC8). It has no Slider/Dial/Wheel usages.
+  The 8 axes are therefore **X, Y, Z, Rx, Ry, Rz, Rudder, Throttle**, output
+  index 0–7 in that order. Descriptor: 121 of the library's 150-byte buffer;
+  report 33 bytes (16 button + 1 hat + 16 axis). Still to confirm on hardware
+  in `joy.cpl`/DirectInput that Rudder and Throttle show up as two separate
+  axes (DirectInput maps Simulation usages onto its fixed axis set). If they
+  don't, replace the library's descriptor with Slider + Dial **before anyone
+  binds**; changing it later breaks bindings.
 - **Known limit:** WinMM games (`joyGetPosEx`) only see 32 buttons and 6 axes.
   Map important controls into the low indices; the UI should hint at that.
 
@@ -180,8 +188,8 @@ USB is the only way in. A config is not allowed to break it.
    Only NVS read + validation + identity run before `USB.begin()`. A hanging
    sensor or bus can then cost inputs, never the serial port.
 4. **Bootloader entry stays unconditional:** the 1200 bps line-coding handler
-   from [Main.cpp](../../GripController/src/Main.cpp) is registered before
-   `usb_cdc.begin()`, independent of the config. A `InputControllerCommand.enter_bootloader`
+   (now in [DiyUsb](../../firmware_libs/DiyUsb/src/DiyUsb.cpp)) is registered
+   before the CDC interface begins, independent of the config. A `InputControllerCommand.enter_bootloader`
    is added as a second path.
 5. **Never block on the CDC port:** `setTxTimeoutMs(0)` stays. State streaming
    only runs while the plugin asks for it (§7).
@@ -404,7 +412,9 @@ Ship these as JSON in the plugin and one compiled-in default in the firmware:
 
 ## 12. Open questions
 
-- **Exact 8-axis set** exposed by Joystick_ESP32S2 (§4).
+- ~~**Exact 8-axis set** exposed by Joystick_ESP32S2 (§4).~~ Answered in
+  phase 1 from the library source: X, Y, Z, Rx, Ry, Rz, Rudder, Throttle (§4).
+  Only the DirectInput view of Rudder/Throttle is left for the hardware test.
 - **Warthog hat bits:** which of the 24 bits form the hats (read them from the
   live view in phase 2).
 - **Does the HOTAS stay on PCB 13 once a dedicated controller exists?** If so,
@@ -415,12 +425,79 @@ Ship these as JSON in the plugin and one compiled-in default in the firmware:
 | Phase | Scope | Exit criterion |
 |---|---|---|
 | **0** ✅ | Shared firmware libs (§10.2): extract `DiyFraming` and `DiyUsb` from the FFB firmware, switch the FFB main env to them | FFB firmware behaves unchanged on PCB 13 (protocol, HID name, 1200 bps flash). **Done 2026-12-17, compile + native tests only** (`test_framing_native`: CRC check value, COBS vectors, 1–1600 B round trips, overflow/truncation); hardware check deferred to the end of the plan. `DiyFraming` has its own COBS (PacketSerial and FastCRC dropped): its decoder never delivers empty, overflowed or truncated frames, which PacketSerial did |
-| **1** | Rename `GripController/` → `InputController/`. Firmware core: element engine (DigitalPin, As5600, AxisProc, ThresholdButton, ButtonMap, HatMap), fixed 128/2/8 descriptor, `diy_input_controller.proto`, NVS storage + validation + safe mode, runtime identity, migration from the `grip` namespace, built-in MD500 default | MD500 grip flashed with keep-config behaves exactly as before (same buttons, axis, threshold, calibration kept); a corrupt config forces safe mode with USB alive; a 1200 bps re-flash works from safe mode |
+| **1** ✅ | Rename `GripController/` → `InputController/`. Firmware core: element engine (DigitalPin, As5600, AxisProc, ThresholdButton, ButtonMap, HatMap), fixed 128/2/8 descriptor, `diy_input_controller.proto`, NVS storage + validation + safe mode, runtime identity, migration from the `grip` namespace, built-in MD500 default | MD500 grip flashed with keep-config behaves exactly as before (same buttons, axis, threshold, calibration kept); a corrupt config forces safe mode with USB alive; a 1200 bps re-flash works from safe mode. **Done 2026-12-17, compile + native tests only; hardware test deferred to the end of the plan.** Deviations: §13.1 |
 | **2** | ShiftRegChain (port of `GripReader`) + Warthog config on a dedicated S3-Zero | all 24 bits and both hats correct in `joy.cpl`; disconnecting the grip releases all buttons |
 | **3** | Plugin: scanner range + serial tracking, `InputControllerConnection`, minimal tab (info, identity, JSON import/export, live view, calibration commands), backups | change PID + name from the plugin → device re-enumerates, plugin finds it again by serial, config intact |
 | **4** | Full element editor UI with pin/conflict checks | build the MD500 config from scratch in the UI without touching JSON |
 | **5** (opt.) | FFB gateway links `InputElements` in place of `HAS_GRIP_SPI`; FFB proto imports the input config (§10.1) | PCB 13 HOTAS unchanged in behaviour, now configured from the plugin |
 | **later** | ADC, encoders, toggle/pulse, shift layers, more sensors, I2C mux | — |
+
+### 13.1 Phase 1 notes and deviations
+
+Where the implementation differs from or adds to the text above:
+
+- **Layout:** env `input-controller-s3-zero` (was `grip-s3-mini`), variant
+  `variants/s3_zero`, package `OTA/firmware_input-controller-s3-zero.ffbota`.
+  App sources: `Main.cpp` (boot order, protocol, tick), `ConfigCodec`
+  (proto ↔ `ie::Config`), `DefaultConfig` (MD500 + migration), `ConfigStore`
+  (NVS), `BootGuard` (safe-mode counter), `include/Board.h` (allowed pins).
+- **`InputElements` has its own plain config structs** (`ie::Config`), not the
+  nanopb types: `firmware_libs` carries no protobuf types. The app translates
+  losslessly (full wire widths) and `ie::validate()` judges the values, so the
+  phase-5 gateway can link the engine without this proto.
+- **Proto names:** every type has the `InputController` prefix, also the ones §7
+  writes without it (`InputControllerConfigRequest`,
+  `InputControllerApplyResult`), and every enum value the `INPUT_CONTROLLER_`
+  prefix (proto3 enum values are file-global; nanopb `long_names:false`).
+  `InputControllerCommand` is `type` enum + `target` + `stream_interval_ms`
+  instead of a oneof; the keep-alive is resending `START_STREAM`; a
+  `GET_INFO` command was added for "info on request". `InputControllerConfig`
+  field numbers 1–9 in §7 order; `InputControllerShiftRegChain` is defined
+  (field 5) but rejected with `NOT_SUPPORTED` until phase 2, and
+  `limits.max_shift_chains` reports 0.
+- **References:** one id namespace (ids ≥ 1) across digital pins, shift chains,
+  AS5600s and AxisProcs; digital channels are `{source id, bit}`. Missing
+  HatMap directions are allowed (never pressed); a hat with none is rejected.
+- **Where the grip logic lives:** unwrap, glitch reject and calibration run in
+  `AxisProc` (generic over a wrapping source); `As5600` only reads the angle and
+  supplies modulus 4096 + `max_step`. `As5600.invert` reverses the sensor
+  (`4095 - raw`), `AxisProc.invert` the travel. AGC/STATUS are read only while
+  streaming.
+- **Calibration commands:** `RESET_CALIBRATION(target = AxisProc id)` switches
+  that axis to auto-calibration in RAM and restarts it; `SAVE_CALIBRATION`
+  writes every measured auto range into the config as stored, validates,
+  persists, adopts it without an output jump (like the grip's `s`), replies and
+  pushes the config.
+- **Migration** (§5.2) is not written back: the MD500 default + `grip`
+  calibration is re-derived each boot until a config is stored, and the `grip`
+  keys stay (downgrade still works). `CLEAR_CONFIG` erases `ctrl` **and** `grip`,
+  so a factory reset doesn't resurrect the old calibration.
+- **Storage order:** `ver` is written (only when it differs) before `cfg`, so an
+  interrupted save never leaves a `cfg` without a version. A missing/other `ver`
+  is safe mode `SCHEMA_MISMATCH`.
+- **Safe mode** counts every boot that doesn't reach 10 s (power-on resets the
+  sequence; deliberate restarts clear it first); the 4th such boot is safe mode.
+  The loop task runs under the task watchdog (5 s, panics) so a hang counts too.
+  A stored config that doesn't decode/validate also starts safe mode. In safe
+  mode `get_config` returns the stored config if it decodes, so the plugin can
+  fix it.
+- **CDC TX:** DiyUsb's 0 ms TX timeout plus TinyUSB's 64-byte TX FIFO lets one
+  `write()` deliver only ~128 bytes. The controller wraps the CDC port in a
+  writer that keeps going while the host drains and gives up after 20 ms
+  without progress. (The FFB firmware writes frames the same single-`write()`
+  way; worth checking that its larger frames aren't cut.)
+- **I2C:** 10 ms transaction timeout (core default 50 ms) to bound a hung bus;
+  `internal_pullups = false` disables the core's always-on pull-ups.
+- **Tests:** `InputController/[env:native]` (not `ESP32/`): they need the
+  controller proto. `test_engine_native` (validation + processing, 21 tests),
+  `test_config_native` (codec, MD500, board policy, and the MD500 config on the
+  engine against a verbatim model of the old grip loop over 220k random ticks
+  with bounces, seam crossings, glitches and read errors: identical buttons and
+  axis every tick).
+- **Hardware checks left for the end of the plan:** the §13 phase-1 exit
+  criterion; Rudder/Throttle in `joy.cpl` (§4); safe-mode entry with a config
+  that crashes in `begin()` on a board with a reachable BOOT button (§14);
+  1200 baud flash from safe mode.
 
 ## 14. Risks / notes
 

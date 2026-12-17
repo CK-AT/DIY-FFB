@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include "soc/soc_caps.h"
 
-// Project-local variant for GripController — a copy of the framework's
+// Project-local variant for the InputController — a copy of the framework's
 // lolin_s3_mini variant (arduino-esp32 3.3.12) with one change: USB_VID/USB_PID
 // are #ifndef-guarded so the build flags in platformio.ini (-DUSB_VID/-DUSB_PID)
 // win. The stock variant hard-defines them unguarded. The fallbacks below match

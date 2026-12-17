@@ -46,7 +46,7 @@ Set at runtime in `CommManager::setup_joystick()`
 |---|---|---|---|
 | `303B:8210+N` | `DIY-FFB-Gateway-N` | gateway, N = index | protocol connection; flash target |
 | `303B:8220+N` | `DIY-FFB-Axis-N` | axis node | flash target only (protocol goes via gateway/CAN) |
-| `303B:8230` | `DIY-FFB-Grip-…` | GripController | HID-only; CDC only in cal mode — list, don't connect |
+| `303B:8230` | `DIY-FFB-Grip-…` | GripController (now InputController, Plan 30) | HID-only; CDC only in cal mode — list, don't connect |
 | `303A:1001` | (ROM) | S3 USB-Serial/JTAG = **ROM download mode** | flash transport |
 | `303A:0009` | (ROM) | S3 ROM over USB-OTG (`IMAGE_CHIP_ID`=9) | flash transport (not expected on our boards) |
 | `1A86:*` | CH343 | PCB 13 UART0 console (boot/panic log, 115200); has auto-program DTR/RTS wiring | label as console; recovery flash path (§4.4) |

@@ -38,7 +38,7 @@ def _load_board_versions(json_path: Path) -> dict[int, str]:
 
 
 def _resolve_board_name(env, project_dir: Path) -> str:
-    # Projects without PCB_VERSION (e.g. GripController) name themselves.
+    # Projects without PCB_VERSION (e.g. InputController) name themselves.
     explicit = env.GetProjectOption("custom_ota_board", "").strip()
     if explicit:
         return explicit

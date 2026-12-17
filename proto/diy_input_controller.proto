@@ -1,0 +1,307 @@
+syntax = "proto3";
+
+// InputController protocol (Plan 30, docs/plans/30_input_controller.md).
+//
+// Carried on the InputController's USB CDC port with the same framing as the
+// FFB boards: COBS( protobuf || CRC16-Modbus ) || 0x00 (firmware_libs/DiyFraming,
+// SimHubPlugin/FrameSerial.cs). Deliberately NOT part of diy_ffb_protocol.proto
+// (Plan 30 §10.1, option C): nanopb sizes the FFB `Message` union by its largest
+// member, and an input config would grow every FFB `Message` on the realtime
+// task stacks.
+//
+// Naming rule: every type carries the `InputController` prefix and every enum
+// value the `INPUT_CONTROLLER_` prefix. Neither file has a package, so proto3
+// enum values live in one global scope; the prefixes keep both files
+// compilable together (phase 5 imports this file from the FFB proto).
+//
+// Limits (max_count / max_size) are in diy_input_controller.options and mirror
+// firmware_libs/InputElements/src/InputElementsConfig.h.
+
+option csharp_namespace = "DiyFfb.InputControllerProtocol";
+
+// Bumped on any change that makes a stored config decode differently. The
+// firmware keeps it next to the stored config (NVS `ctrl/ver`) and treats a
+// mismatch as an invalid stored config (safe mode, see InputControllerInfo).
+enum InputControllerSchema {
+  INPUT_CONTROLLER_SCHEMA_UNSPECIFIED = 0;
+  INPUT_CONTROLLER_SCHEMA_CURRENT = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Config
+// ---------------------------------------------------------------------------
+
+// USB identity. VID is fixed (0x303B), manufacturer is fixed ("OpenSource").
+message InputControllerIdentity {
+  string product_name = 1;  // 1..48 printable ASCII chars
+  uint32 pid = 2;           // 0x8230..0x823F only
+}
+
+enum InputControllerPull {
+  INPUT_CONTROLLER_PULL_NONE = 0;
+  INPUT_CONTROLLER_PULL_UP = 1;
+  INPUT_CONTROLLER_PULL_DOWN = 2;
+}
+
+// One of the S3's two hardware I2C controllers. AS5600s reference it by `bus`.
+message InputControllerI2cBus {
+  uint32 bus = 1;               // 0 or 1
+  uint32 sda = 2;               // GPIO
+  uint32 scl = 3;               // GPIO
+  uint32 freq_hz = 4;           // 10 kHz .. 1 MHz; 100 kHz without external pull-ups
+  bool internal_pullups = 5;    // false: external pull-ups fitted
+}
+
+// A directly wired switch: one digital channel (bit 0).
+message InputControllerDigitalPin {
+  uint32 id = 1;                // element id, >= 1, unique across all elements
+  uint32 pin = 2;               // GPIO
+  InputControllerPull pull = 3;
+  bool active_low = 4;          // true: pressed = LOW (switch to GND + pull-up)
+  uint32 debounce_ms = 5;       // a new level must be stable this long (0..1000)
+}
+
+// AS5600 magnetic angle sensor (fixed I2C address 0x36, so one per bus).
+// One analog channel: the 12-bit raw angle, which wraps at 4096.
+message InputControllerAs5600 {
+  uint32 id = 1;                // element id
+  uint32 bus = 2;               // InputControllerI2cBus.bus
+  bool invert = 3;              // reverse the counting direction (raw' = 4095 - raw)
+  uint32 max_step = 4;          // largest plausible change per 4 ms tick (1..2047); larger = glitch, ignored
+}
+
+// 74HC165-style shift-register chain (Plan 30 phase 2). Defined now so field
+// numbers are stable; phase-1 firmware rejects any config that contains one.
+message InputControllerShiftRegChain {
+  uint32 id = 1;
+  uint32 sck = 2;
+  uint32 miso = 3;
+  uint32 cs = 4;
+  uint32 bytes = 5;                 // 1..4; channel n = bit (7 - n%8) of byte n/8 (MSB of byte 0 first)
+  uint32 freq_hz = 6;               // default 500 kHz
+  uint32 spi_mode = 7;              // default 0
+  uint32 debounce_polls = 8;        // default 3
+  bool active_low = 9;
+  bool disconnect_on_all_zero = 10; // all-zero read = unplugged, release everything
+}
+
+// Reference to one digital channel: an element id plus the bit within it
+// (DigitalPin: always 0; ShiftRegChain: 0..bytes*8-1).
+message InputControllerChannelRef {
+  uint32 source = 1;
+  uint32 bit = 2;
+}
+
+enum InputControllerCalibrationMode {
+  INPUT_CONTROLLER_CALIBRATION_AUTO = 0;    // track observed min/max since boot (or reset)
+  INPUT_CONTROLLER_CALIBRATION_STORED = 1;  // fixed range stored_min .. stored_min + stored_span
+}
+
+// Analog source -> one HID axis. For a wrapping source (AS5600) the raw value
+// is unwrapped across the 0/4095 seam first, so the travel may cross it.
+// Output axes: 0 X, 1 Y, 2 Z, 3 Rx, 4 Ry, 5 Rz, 6 Rudder, 7 Throttle.
+message InputControllerAxisProc {
+  uint32 id = 1;                // element id (ThresholdButton.source)
+  uint32 source = 2;            // id of an analog source (As5600)
+  uint32 output_axis = 3;       // 0..7, one writer per axis
+  InputControllerCalibrationMode calibration = 4;
+  int32 stored_min = 5;         // STORED: start of travel (wrapping source: absolute angle 0..4095)
+  int32 stored_span = 6;        // STORED: travel length in counts, > 0
+  bool invert = 7;              // applied to the 0..1 travel
+  float deadzone_low = 8;       // fraction of travel clamped to 0 at the low end
+  float deadzone_high = 9;      // fraction of travel clamped to 1 at the high end
+}
+
+// Virtual button driven by an AxisProc's processed 0..1 travel.
+// on >= off: ON when travel >= on, OFF again when travel < off (rising).
+// on <  off: ON when travel <= on, OFF again when travel > off (falling).
+message InputControllerThresholdButton {
+  uint32 source = 1;            // AxisProc id
+  float on = 2;
+  float off = 3;
+  uint32 output_button = 4;     // 0..127; OR-ed with any other writer
+}
+
+// Digital channel -> HID button. Several writers on one button are OR-ed.
+message InputControllerButtonMap {
+  InputControllerChannelRef source = 1;
+  uint32 output_button = 2;     // 0..127
+  bool invert = 3;
+}
+
+// Four digital channels -> one 8-way hat. Diagonals from adjacent pairs,
+// opposite pairs cancel. A missing direction never reads as pressed.
+message InputControllerHatMap {
+  InputControllerChannelRef up = 1;
+  InputControllerChannelRef right = 2;
+  InputControllerChannelRef down = 3;
+  InputControllerChannelRef left = 4;
+  uint32 output_hat = 5;        // 0..1, one writer per hat
+}
+
+message InputControllerConfig {
+  InputControllerIdentity identity = 1;
+  repeated InputControllerI2cBus i2c_buses = 2;
+  repeated InputControllerDigitalPin digital_pins = 3;
+  repeated InputControllerAs5600 as5600 = 4;
+  repeated InputControllerShiftRegChain shift_chains = 5;
+  repeated InputControllerAxisProc axis_procs = 6;
+  repeated InputControllerThresholdButton threshold_buttons = 7;
+  repeated InputControllerButtonMap button_maps = 8;
+  repeated InputControllerHatMap hat_maps = 9;
+}
+
+// ---------------------------------------------------------------------------
+// Device info
+// ---------------------------------------------------------------------------
+
+enum InputControllerConfigSource {
+  INPUT_CONTROLLER_CONFIG_SOURCE_DEFAULT = 0;          // compiled-in default, nothing stored
+  INPUT_CONTROLLER_CONFIG_SOURCE_DEFAULT_MIGRATED = 1; // default + calibration from the old grip firmware (NVS `grip`)
+  INPUT_CONTROLLER_CONFIG_SOURCE_STORED = 2;           // NVS `ctrl/cfg`
+  INPUT_CONTROLLER_CONFIG_SOURCE_NONE = 3;             // safe mode: no elements running
+}
+
+enum InputControllerSafeModeReason {
+  INPUT_CONTROLLER_SAFE_MODE_NONE = 0;
+  INPUT_CONTROLLER_SAFE_MODE_BOOT_LOOP = 1;        // 3 crashed boots in a row
+  INPUT_CONTROLLER_SAFE_MODE_CONFIG_INVALID = 2;   // stored config failed to decode or validate
+  INPUT_CONTROLLER_SAFE_MODE_SCHEMA_MISMATCH = 3;  // stored config is from another schema version
+}
+
+// What the firmware accepts, so the UI never hard-codes board knowledge.
+message InputControllerLimits {
+  uint32 max_i2c_buses = 1;
+  uint32 max_digital_pins = 2;
+  uint32 max_as5600 = 3;
+  uint32 max_shift_chains = 4;      // 0 until phase 2
+  uint32 max_axis_procs = 5;
+  uint32 max_threshold_buttons = 6;
+  uint32 max_button_maps = 7;
+  uint32 max_hat_maps = 8;
+  uint32 button_count = 9;          // HID descriptor: 128
+  uint32 hat_count = 10;            // 2
+  uint32 axis_count = 11;           // 8
+  repeated uint32 allowed_pins = 12;
+  uint32 pid_min = 13;
+  uint32 pid_max = 14;
+  uint32 product_name_max_len = 15;
+}
+
+message InputControllerInfo {
+  string firmware_version = 1;
+  string board = 2;                 // .ffbota board name, e.g. DIY-FFB-InputController-S3-Zero
+  string serial = 3;                // USB serial number (lowercase hex eFuse MAC)
+  uint32 schema_version = 4;        // InputControllerSchema
+  bool safe_mode = 5;
+  InputControllerSafeModeReason safe_mode_reason = 6;
+  string safe_mode_detail = 7;      // e.g. the validation error of the stored config
+  InputControllerLimits limits = 8;
+  InputControllerIdentity active_identity = 9;  // what USB enumerated with this boot
+  InputControllerConfigSource config_source = 10;
+  uint32 boot_count = 11;           // consecutive crashed boots seen at this boot
+}
+
+message InputControllerConfigRequest {
+}
+
+// ---------------------------------------------------------------------------
+// Replies, state, commands, log
+// ---------------------------------------------------------------------------
+
+enum InputControllerApplyError {
+  INPUT_CONTROLLER_APPLY_OK = 0;
+  INPUT_CONTROLLER_APPLY_DECODE_FAILED = 1;
+  INPUT_CONTROLLER_APPLY_TOO_MANY = 2;          // list longer than the firmware limit
+  INPUT_CONTROLLER_APPLY_PIN_NOT_ALLOWED = 3;   // USB, strapping, flash/PSRAM, LED pins, or not a GPIO
+  INPUT_CONTROLLER_APPLY_PIN_IN_USE = 4;
+  INPUT_CONTROLLER_APPLY_DUPLICATE_ID = 5;
+  INPUT_CONTROLLER_APPLY_BAD_REFERENCE = 6;     // unknown id, wrong element type, bit out of range
+  INPUT_CONTROLLER_APPLY_OUT_OF_RANGE = 7;
+  INPUT_CONTROLLER_APPLY_CONFLICT = 8;          // two writers on one axis/hat, two AS5600 on one bus, bus defined twice
+  INPUT_CONTROLLER_APPLY_IDENTITY_INVALID = 9;
+  INPUT_CONTROLLER_APPLY_NOT_SUPPORTED = 10;    // element type not implemented by this firmware
+  INPUT_CONTROLLER_APPLY_STORAGE_FAILED = 11;   // NVS write failed; old config kept
+  INPUT_CONTROLLER_APPLY_NOTHING_TO_DO = 12;    // e.g. save_calibration with no measured range
+}
+
+// Reply to a config set, save_calibration and clear_config.
+message InputControllerApplyResult {
+  bool ok = 1;
+  InputControllerApplyError error = 2;
+  string field = 3;                 // e.g. "digital_pins[2].pin"
+  string reason = 4;
+  bool reboot_pending = 5;          // identity changed: the device restarts right after this reply
+}
+
+// Bit masks are by list index in the active config (bit i = element i).
+message InputControllerAs5600State {
+  uint32 raw_angle = 1;
+  bool read_ok = 2;                 // last I2C read succeeded
+  uint32 agc = 3;                   // AGC register; aim for mid-range
+  uint32 status = 4;                // STATUS register: 0x20 magnet detected, 0x10 too weak, 0x08 too strong
+}
+
+message InputControllerAxisProcState {
+  float travel = 1;                 // processed 0..1
+  int32 position = 2;               // unwrapped position in source counts
+  int32 range_min = 3;              // active range (auto: observed; stored: stored window)
+  int32 range_max = 4;
+  bool calibrated = 5;              // range_max > range_min
+  bool auto_calibrating = 6;
+}
+
+message InputControllerState {
+  uint32 uptime_ms = 1;
+  uint32 digital_raw = 2;           // DigitalPin levels before debounce (pressed = 1)
+  uint32 digital_stable = 3;        // after debounce
+  repeated uint32 shift_chain_bits = 4;  // phase 2
+  repeated InputControllerAs5600State as5600 = 5;
+  repeated InputControllerAxisProcState axis_procs = 6;
+  uint32 threshold_buttons = 7;     // bit i = threshold_buttons[i] is on
+  bytes buttons = 8;                // 16 bytes, button n = bit n%8 of byte n/8
+  repeated int32 hats = 9;          // degrees 0..315, -1 = centred
+  repeated uint32 axes = 10;        // 0..65535, X Y Z Rx Ry Rz Rudder Throttle
+  uint32 tick_overruns = 11;        // ticks that took longer than the 4 ms period
+}
+
+enum InputControllerCommandType {
+  INPUT_CONTROLLER_COMMAND_NONE = 0;
+  INPUT_CONTROLLER_COMMAND_GET_INFO = 1;
+  INPUT_CONTROLLER_COMMAND_START_STREAM = 2;     // also the keep-alive: resend at least every 5 s
+  INPUT_CONTROLLER_COMMAND_STOP_STREAM = 3;
+  INPUT_CONTROLLER_COMMAND_RESET_CALIBRATION = 4;// target = AxisProc id: restart auto-calibration (not saved)
+  INPUT_CONTROLLER_COMMAND_SAVE_CALIBRATION = 5; // measured auto ranges -> stored, persisted, config pushed
+  INPUT_CONTROLLER_COMMAND_CLEAR_CONFIG = 6;     // erase the stored config (and old grip calibration); default + default identity
+  INPUT_CONTROLLER_COMMAND_REBOOT = 7;
+  INPUT_CONTROLLER_COMMAND_ENTER_BOOTLOADER = 8; // same as the 1200 baud touch
+}
+
+message InputControllerCommand {
+  InputControllerCommandType type = 1;
+  uint32 target = 2;
+  uint32 stream_interval_ms = 3;    // START_STREAM: 0 = default (40 ms); clamped to 20..1000
+}
+
+enum InputControllerLogLevel {
+  INPUT_CONTROLLER_LOG_INFO = 0;
+  INPUT_CONTROLLER_LOG_WARNING = 1;
+  INPUT_CONTROLLER_LOG_ERROR = 2;
+}
+
+message InputControllerLog {
+  InputControllerLogLevel level = 1;
+  string text = 2;
+}
+
+message InputControllerMessage {
+  oneof payload {
+    InputControllerInfo info = 1;                    // device -> plugin, on port open + on request
+    InputControllerConfig config = 2;                // both directions (get reply / set)
+    InputControllerConfigRequest get_config = 3;     // plugin -> device
+    InputControllerApplyResult apply_result = 4;     // device -> plugin
+    InputControllerState state = 5;                  // device -> plugin, only while streaming
+    InputControllerCommand command = 6;              // plugin -> device
+    InputControllerLog log = 7;                      // device -> plugin
+  }
+}

@@ -36,7 +36,7 @@ Relative to the upstream project, this repository adds:
 | **Flight sims** | Native MSFS SimConnect integration (pure-C#), X-Plane DataRef provider, helicopter & aircraft force models (load, vibration, trim). |
 | **Signal processing** | A node-based **graph engine** in the SimHub plugin: telemetry → DSP nodes → actuator force, editable in a visual graph editor with reusable templates and embedded subgraphs. |
 | **Config model** | **Axes** assigned to **Functions**, Tiered **Hardware → Profile → User** configuration with per-function overrides |
-| **New subprojects** | `XPlanePlugin` and `GripController` — none of which exist upstream. |
+| **New subprojects** | `XPlanePlugin` and `InputController` — none of which exist upstream. |
 | **Firmware** | Multi-axis sync over CAN, admittance control based on a custom physics engine, A6 servo protocol work, sensorless homing and Wi-Fi OTA. |
 
 # Repository layout
@@ -46,8 +46,9 @@ Relative to the upstream project, this repository adds:
 | [`ESP32/`](ESP32/) | Actuator firmware (PlatformIO). See [`ESP32/README.md`](ESP32/README.md). |
 | [`SimHubPlugin/`](SimHubPlugin/) | SimHub plugin: config UI, graph engine, effects, in-process MSFS/X-Plane bridges. |
 | [`XPlanePlugin/`](XPlanePlugin/) | X-Plane DataRef data provider + DataRefLogger. |
-| [`GripController/`](GripController/) | Standalone USB-HID grip firmware (ESP32-S3, AS5600 + buttons). |
-| [`proto/`](proto/) | `diy_ffb_protocol` protobuf schema (host ↔ firmware). |
+| [`InputController/`](InputController/) | Configurable USB-HID input device firmware (ESP32-S3): grips, button boxes; inputs and USB identity set from the plugin. |
+| [`firmware_libs/`](firmware_libs/) | PlatformIO libraries shared by the firmwares (USB, framing, input elements). |
+| [`proto/`](proto/) | `diy_ffb_protocol` (FFB boards) and `diy_input_controller` (InputController) protobuf schemas. |
 | [`docs/`](docs/) | Design plans and architecture notes. |
 | [`SimHubPlugin/graphs/`](SimHubPlugin/graphs/) | Graph templates (automotive, heli, plane). |
 

@@ -1,0 +1,8 @@
+{
+  "name": "InputElements",
+  "version": "1.0.0",
+  "description": "Input element engine for the DIY-FFB InputController (Plan 30): sources (digital pins, AS5600) -> processors (axis, threshold, button, hat) -> HID output slots. No USB or protocol code; hardware behind a thin HAL.",
+  "license": "CC-BY-NC-SA-4.0",
+  "frameworks": "*",
+  "platforms": "*"
+}

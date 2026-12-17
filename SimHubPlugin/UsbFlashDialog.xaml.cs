@@ -255,22 +255,44 @@ namespace DiyFfb
         }
 
         /// <summary>
+        /// .ffbota board names of input-controller firmware (Plan 30 §8): the old
+        /// GripController build and its successor, the InputController. Both run on
+        /// the same S3-Zero, so either may go onto a controller port during the
+        /// transition.
+        /// </summary>
+        private static readonly string[] ControllerBoards =
+        {
+            "DIY-FFB-Grip-S3-Zero",
+            "DIY-FFB-InputController-S3-Zero",
+        };
+
+        private static bool IsControllerFirmware(string board)
+        {
+            foreach (string name in ControllerBoards)
+            {
+                if (string.Equals(board, name, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
+        /// <summary>
         /// Why <paramref name="board"/> looks wrong for <paramref name="port"/>, or
-        /// null. The grip is its own firmware (GripController, board name contains
-        /// "Grip"); FFB boards are checked against what the connected devices report.
+        /// null. Controller firmware (GripController / InputController, see
+        /// <see cref="ControllerBoards"/>) is its own image; FFB boards are checked
+        /// against what the connected devices report.
         /// </summary>
         private string BoardMismatch(UsbPort port, string board)
         {
-            bool gripFirmware = board.IndexOf("Grip", StringComparison.OrdinalIgnoreCase) >= 0;
+            bool controllerFirmware = IsControllerFirmware(board);
             if (port.Role == UsbPortRole.Grip)
             {
-                return gripFirmware ? null : $"{port.Label} is a grip, but this firmware is for {board}.";
+                return controllerFirmware ? null : $"{port.Label} is an input controller, but this firmware is for {board}.";
             }
-            if (gripFirmware)
+            if (controllerFirmware)
             {
                 return port.Role == UsbPortRole.Gateway || port.Role == UsbPortRole.Axis
-                    ? $"{port.Label} is an FFB board, but this is grip firmware ({board})."
-                    : $"This is grip firmware ({board}); make sure {port.Label} is the grip.";
+                    ? $"{port.Label} is an FFB board, but this is input controller firmware ({board})."
+                    : $"This is input controller firmware ({board}); make sure {port.Label} is the controller.";
             }
             if (!string.IsNullOrWhiteSpace(reportedBoard)
                 && !string.Equals(board, reportedBoard, StringComparison.OrdinalIgnoreCase))
