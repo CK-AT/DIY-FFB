@@ -1,0 +1,442 @@
+# Plan 30 — InputController: a configurable USB input device
+
+Turn `GripController/` from a hard-wired grip (pins and behaviour in
+`GripConfig.h`) into **InputController**: a **generic USB HID input device whose inputs, processing and
+USB identity are configured at runtime from the SimHub plugin**, over the same
+COBS + CRC16 + protobuf transport the FFB boards use. One firmware image serves
+every controller: the MD500 collective grip, a Thrustmaster HOTAS grip, a button
+box, and so on. Only the stored config differs.
+
+**Naming.** The project folder becomes `InputController/`, the `.ffbota` board
+`DIY-FFB-InputController-S3-Zero`, the plugin's port role `InputController`.
+In this document "controller" means an InputController.
+
+**Related:**
+- [Plan 29](29_usb_port_detection_and_flasher.md): VID/PID scheme, `UsbDeviceScanner`, USB Flash dialog.
+- [Plan 11](11_grip_actions_migration.md) / [Plan 25](25_unified_msfs_input_binding.md): how grip inputs reach SimHub and MSFS today.
+
+---
+
+## 1. Why
+
+- **Every new controller is a firmware fork today.** Wiring, button order, the
+  virtual axis button, product name and PID are compile-time constants in
+  [GripConfig.h](../../GripController/include/GripConfig.h) and
+  [platformio.ini](../../GripController/platformio.ini).
+- **The HOTAS grip is tied to an FFB board.** It works, but only through
+  `GripReader` on PCB 13 configured as gateway 2
+  ([GripReader.cpp](../../ESP32/src/GripReader.cpp),
+  [Main.h:461](../../ESP32/include/Main.h#L461)). It costs a full FFB board for
+  24 buttons, and its button indices (24–47) are hard-coded in
+  [CommManager.cpp:847](../../ESP32/src/CommManager.cpp#L847).
+- **The building blocks already exist:**
+  - The grip firmware runs composite HID + CDC on every boot and can be flashed
+    with a 1200 bps touch.
+  - [ProtobufSerial<T>](../../SimHubPlugin/ProtobufSerial.cs) is already generic
+    over the message type.
+  - The FFB firmware already sets PID and product name at runtime
+    ([CommManager.cpp:113](../../ESP32/src/CommManager.cpp#L113)).
+
+## 2. Goals / non-goals
+
+**Goals**
+- One firmware, configured at runtime: inputs, processing, HID mapping, **USB
+  product name and PID**.
+- Phase-1 element types: digital pins, AS5600 magnetic angle sensor,
+  74HC165 shift-register chain, threshold (virtual) buttons, 4-way hats.
+- A config can never take USB away (§6). The board is often inside a grip with
+  no reachable BOOT button.
+- Today's MD500 grip and the PCB-13 HOTAS grip are both expressible as configs
+  with unchanged behaviour.
+
+**Non-goals (v1)**
+- Profile-dependent controller configs. A controller has **one** config, outside
+  the Hardware → Profile → User layering.
+- Running on the FFB boards. Keep the element engine portable (§9) so the
+  gateway could replace `HAS_GRIP_SPI` later, but don't do it in this plan.
+- Per-config HID descriptors (see §4).
+- OTA. The controller has no WiFi path; USB flashing only.
+
+## 3. Architecture: sources → processors → outputs
+
+```
+ Sources (hardware)          Processors                    Outputs (HID slots)
+ ─────────────────           ──────────                    ───────────────────
+ DigitalPin      ─ bit ─┐
+ ShiftRegChain   ─ bits ┼──► ButtonMap (invert) ─────────► button[0..127]
+                        ├──► HatMap (4 bits → 8-way) ────► hat[0..1]
+ AS5600          ─ angle┼──► AxisProc (unwrap, cal, ──────► axis[X..]
+ (later: ADC, …)        │      invert, deadzone)    └─ val ─► ThresholdButton
+                        │                                    (on/off, hysteresis)
+                        │                                      └────► button[n]
+```
+
+- **Sources** produce *channels*: digital channels (one per pin or shift-register
+  bit) and analog channels (a raw value per sensor). Each source has a small
+  numeric `id` that processors reference. No string lookups at runtime.
+- **Processors** read channels and write output slots. Several digital mappings
+  may target the same button: they are OR-ed. Two processors writing the same
+  axis is a validation error.
+- **One fixed tick** (4 ms, as today): poll all sources → run processors →
+  `sendState()`. With a few elements this stays far below 1 ms per tick.
+
+### 3.1 Phase-1 element types
+
+| Element | Config fields | Notes / source of truth |
+|---|---|---|
+| **I2cBus** | `bus` (0/1), `sda`, `scl`, `freq_hz`, `internal_pullups` | 2 hardware controllers on the S3. Today's grip runs 100 kHz on internal pull-ups. |
+| **DigitalPin** | `pin`, `pull` (up/down/none), `active_low`, `debounce_ms` | From today's `BUTTON_PINS` handling (5 ms debounce). |
+| **As5600** | `bus`, `invert`, `max_step` | Port of today's grip code: 0/4095 unwrap, glitch reject (`MAX_ANGLE_STEP` 512), auto-calibration. The AS5600 has a **fixed address 0x36**, so at most one per I2C bus (two per board) until a mux or an AS5600L is supported. |
+| **ShiftRegChain** | `sck`, `miso`, `cs`, `bytes` (1–4), `freq_hz`, `spi_mode`, `debounce_polls`, `active_low`, `disconnect_on_all_zero` | Direct port of [GripReader](../../ESP32/src/GripReader.cpp), proven with the Warthog grip on PCB 13: HSPI, 500 kHz, MODE0, MSB first, CS drives CE, 5 µs settle, per-bit debounce of 3 polls, an all-zero read means the grip is unplugged. Defaults = those values. Bit *n* = MSB of byte 0 first, same as `isPressed()`. |
+| **AxisProc** | `source`, `output_axis`, calibration (`auto` \| `stored min/span`), `invert`, `deadzone_low/high` | Calibration replaces NVS namespace `grip` (§5.2). |
+| **ThresholdButton** | `source` (an AxisProc), `on`, `off`, `output_button` | Generalises today's `AXIS_BUTTON_THRESHOLD`/`HYSTERESIS`. Two thresholds rather than threshold + hysteresis: `on > off` fires on rising travel, `on < off` on falling. Uses the processed 0..1 travel, like today. |
+| **ButtonMap** | `source` (digital channel), `output_button`, `invert` | |
+| **HatMap** | `up/right/down/left` channels, `output_hat` | The HOTAS hats are 4 switches. Diagonals from adjacent pairs; opposite pairs cancel. |
+
+**Later:** ADC axis, rotary encoder (pulse per detent), toggle/latch,
+pulse-on-press, shift layers, other magnetic sensors (AS5048, TLV493D, MLX90393).
+
+## 4. Fixed HID descriptor (deliberately *not* configurable)
+
+The HID report layout is the **same superset on every controller**, built once
+at boot: **128 buttons, 2 hats, 8 axes**.
+- **Why fixed:** games bind by device + button/axis index. A layout that changed
+  with the config would need USB re-enumeration on every edit and would silently
+  shift bindings. Unused slots simply stay at rest.
+- **Library limits:** Joystick_ESP32S2 takes the button count as a constructor
+  argument and supports at most 2 hats.
+- **Axes:** confirm in `joy.cpl` and DirectInput which axis set the library
+  exposes as 8 usable axes (X, Y, Z, Rx, Ry, Rz + two sliders/simulation
+  controls) before freezing the choice. Changing it later breaks bindings.
+- **Known limit:** WinMM games (`joyGetPosEx`) only see 32 buttons and 6 axes.
+  Map important controls into the low indices; the UI should hint at that.
+
+## 5. USB identity and config storage
+
+### 5.1 Identity is part of the config
+`InputControllerConfig.identity` = `{ product_name, pid }`. VID stays `0x303B`;
+manufacturer stays `OpenSource`.
+- **When it applies:** read from NVS in `setup()` and applied with
+  `USB.PID()`/`USB.productName()` before `USB.begin()`, the same pattern as the
+  FFB firmware. The build-flag `USB_PID`/`USB_PRODUCT` become **defaults only**,
+  used without a stored identity and in safe mode.
+- **PID range:** restricted to the grip block **`0x8230`–`0x823F`**, so the
+  plugin and the flasher always recognise the device as a controller. Reject
+  anything else.
+- **Product name:** printable ASCII only (the string callback widens `char` to
+  UTF-16 one byte at a time), 1–48 chars.
+- **Changing identity needs a USB reconnect.** The firmware acks, saves, then
+  reboots (normal app restart, not the bootloader). Windows then sees a new
+  device: new COM port number, new joystick instance, **game bindings for that
+  controller are lost**, and Windows caches the product name per VID/PID.
+  The UI must say this before applying.
+- **Uniqueness:** give each controller its own PID. Two identical PIDs still
+  work (Windows separates them by the MAC-based serial number), but they share
+  the cached name.
+
+### 5.2 Storage
+- **NVS namespace `ctrl`:**
+  - `cfg`: the encoded `InputControllerConfig` protobuf;
+  - `ver`: the schema version.
+  - Write order: encode → validate → write `cfg` → commit. A failed validation
+    never touches NVS.
+- **Calibration lives inside the config** (AxisProc `stored min/span`). There's
+  no separate calibration key. "Save calibration" writes the measured values into
+  the live config, persists it, and pushes the updated config to the plugin.
+- **Migration from today's grip firmware:** on first boot, with no `ctrl/cfg`
+  but an existing `grip` calibration, build the built-in MD500 default config
+  (§11) with that calibration filled in. The keep-config flash of the new
+  firmware therefore keeps the current calibration.
+- **Plugin backup:** the plugin keeps the last config it read from each
+  controller, keyed by USB serial number, so a factory reset or a new board can
+  be restored in one click. **The device stays the authority**; the plugin copy
+  is only a backup.
+
+## 6. Safety: a config must never take USB away
+
+USB is the only way in. A config is not allowed to break it.
+
+1. **Validation on the device** (reject the whole config and keep the old one):
+   - pins not on the board's allowed list. On the S3-Zero reject at least:
+     - USB D−/D+ **19/20**;
+     - strapping pins **0, 3, 45, 46**;
+     - in-package flash/PSRAM pins **26–32**;
+     - the RGB LED pin, if used.
+   - a pin used twice; more than 2 I2C buses; two AS5600 on one bus;
+   - two writers on one axis; output indices out of range;
+   - an identity outside §5.1;
+   - list sizes above the nanopb `max_count` limits.
+
+   Rejection returns a typed `ApplyResult` with the field and the reason.
+2. **Safe mode:** a boot counter in `RTC_NOINIT` memory. It survives panics and
+   watchdog resets, so it costs no flash wear.
+   - Increment the counter early in `setup()`; clear it after 10 s of stable
+     running.
+   - **After 3 crashed boots in a row,** start without the stored config and
+     with the **default identity**, but with USB + CDC up. Report
+     `safe_mode = true` and the reason in `InputControllerInfo`.
+   - Only the plugin's "Clear config" or a new valid config leaves safe mode.
+3. **Setup order:** USB comes up before any configured source is initialised.
+   Only NVS read + validation + identity run before `USB.begin()`. A hanging
+   sensor or bus can then cost inputs, never the serial port.
+4. **Bootloader entry stays unconditional:** the 1200 bps line-coding handler
+   from [Main.cpp](../../GripController/src/Main.cpp) is registered before
+   `usb_cdc.begin()`, independent of the config. A `InputControllerCommand.enter_bootloader`
+   is added as a second path.
+5. **Never block on the CDC port:** `setTxTimeoutMs(0)` stays. State streaming
+   only runs while the plugin asks for it (§7).
+
+## 7. Protocol
+
+**New file `proto/diy_input_controller.proto`**, not part of `diy_ffb_protocol.proto`.
+Why separate, and how the FFB side can still carry it later: §10. Framing is
+unchanged: COBS + CRC16-Modbus + 0x00 delimiter.
+- **Firmware:** reuse PacketSerial and FastCRC, as in
+  [SerialManager](../../ESP32/include/SerialManager.h) and
+  [MessageTools.cpp](../../ESP32/src/MessageTools.cpp).
+- **Plugin:** `ProtobufSerial<InputControllerMessage>`.
+- **C# namespace:** set `option csharp_namespace` so generated types can't clash
+  with the FFB protocol.
+
+```proto
+message InputControllerMessage {
+  oneof payload {
+    InputControllerInfo    info          = 1;  // device → plugin, on connect + on request
+    InputControllerConfig  config        = 2;  // both directions (get reply / set)
+    ConfigRequest     get_config    = 3;  // plugin → device
+    ApplyResult       apply_result  = 4;  // device → plugin, reply to a set
+    InputControllerState   state         = 5;  // device → plugin, only while streaming
+    InputControllerCommand command       = 6;  // plugin → device
+    InputControllerLog     log           = 7;  // device → plugin
+  }
+}
+```
+
+- **`InputControllerInfo`:**
+  - firmware version and board name;
+  - MAC serial;
+  - schema version;
+  - `safe_mode` and its reason;
+  - limits (max elements per type, button/axis/hat counts, allowed pins), so the
+    UI never hard-codes board knowledge.
+- **`InputControllerConfig`:** `identity`, then repeated `i2c_buses`, `digital_pins`,
+  `as5600`, `shift_chains`, `axis_procs`, `threshold_buttons`, `button_maps`,
+  `hat_maps`.
+- **`InputControllerState`:**
+  - raw source values (pin bits, shift-chain bytes, AS5600 raw angle + AGC +
+    magnet status);
+  - processed axis values and the output button/hat/axis state.
+  - **Streamed at 20–30 Hz only between `command.start_stream` /
+    `stop_stream`**, with a 5 s keep-alive from the plugin. This is a lesson from
+    the gateway: never flood the link or the UI by default.
+- **`InputControllerCommand`:**
+  - `start_stream`, `stop_stream`;
+  - `reset_calibration(axis)`, `save_calibration`;
+  - `clear_config` (the "factory reset" of the config only);
+  - `reboot`, `enter_bootloader`.
+- **`InputControllerLog`:** level + text. Replaces the free-text CDC prints (magnet
+  health and so on). The plain-text debug output goes away once the protocol
+  owns the port.
+
+**Port ownership:** once the protocol is live, the CDC port is the plugin's. A
+serial monitor can still connect when the plugin is closed. The device should
+ignore bytes that don't decode as frames, so stray typing can't harm it.
+
+## 8. Plugin
+
+- **`UsbDeviceScanner`** ([UsbDeviceScanner.cs:68](../../SimHubPlugin/UsbDeviceScanner.cs#L68)):
+  - Rename the role `Grip` → `InputController` and match the PID range
+    `0x8230..0x823F`, not just `== 0x8230`.
+  - Label ports with the product name.
+  - Track controllers by **USB serial number** (from the composite parent, see
+    Plan 29 §2), since PID and COM port change when the identity changes.
+- **`InputControllerConnection`:** one per detected controller, independent of the
+  gateway connection.
+  - Auto-connects and reads `InputControllerInfo` + config.
+  - Releases the port for the flasher, the same way the gateway yields
+    (Plan 29 §4.5).
+  - Message handling stays off the UI thread. State goes through a
+    "latest-value" slot drained by a UI timer, the same pattern as the gateway
+    fix in 4d2d76cf.
+- **UI: "Input Controllers" tab**
+  - Device list: name, PID, firmware, safe-mode badge.
+  - Identity editor, with the "bindings will be lost" warning.
+  - Element editor: lists per element type, pin pickers limited to
+    `InputControllerInfo.allowed_pins`, conflicts shown before sending.
+  - **Live view:** raw and processed values next to each element. Shift-chain
+    bits as a grid, magnet AGC and status, threshold state. This is what makes
+    calibration and threshold setup quick.
+  - Calibration buttons, apply/revert, JSON import/export, "restore backup".
+- **Flash dialog:** the grip-vs-FFB board-name check in
+  [UsbFlashDialog.xaml.cs:259](../../SimHubPlugin/UsbFlashDialog.xaml.cs#L259)
+  accepts both `DIY-FFB-Grip-S3-Zero` and `DIY-FFB-InputController-S3-Zero`
+  as controller firmware during the transition.
+- **Future, not this plan:** the plugin already receives controller state over
+  CDC, so it could expose buttons as SimHub input mappings directly (Plan 11
+  style) without going through DirectInput.
+
+## 9. Firmware structure
+
+- `GripController/` is renamed to `InputController/` (phase 1).
+- **Element engine** in the shared `InputElements` library (§10.2):
+  - one class per source type, with `begin()` / `poll()` / channels;
+  - one per processor type, with `run()`.
+- **`InputController/src/Main.cpp`** shrinks to: USB/CDC setup (via `DiyUsb`),
+  protocol pump (via `DiyFraming`), config load/validate/apply, tick.
+- **Keep the element engine free of USB and protocol code.** It takes a decoded
+  config and writes into an output struct. That keeps it unit-testable as native
+  tests and lets the FFB gateway adopt it later in place of `HAS_GRIP_SPI`.
+- **Applying a config at runtime:** stop the tick, tear down all sources
+  (`Wire.end()`, `spi->end()`, pins back to input), build the new set, restart.
+  No reboot needed unless the identity changed.
+- nanopb with `max_count` options in `proto/diy_input_controller.options`, and
+  static allocation for elements. No heap churn on config apply.
+
+## 10. Shared codebase and protocol
+
+Two separate questions: does the InputController share the **protocol** with the
+FFB firmware, and does it share **firmware code**? The plugin side needs no
+decision: `FrameSerial` and `ProtobufSerial<T>` are already generic, and
+`UsbDeviceScanner` and the flasher already serve both device families.
+
+### 10.1 Protocol
+
+| | **A. Separate proto** | **B. One proto, one `Message`** | **C. Separate proto, importable** |
+|---|---|---|---|
+| Codegen | 2nd `protoc` call in the csproj pre-build (today it compiles one file), own `custom_nanopb_protos` in the controller project | nothing new | as A, plus an `import` in the FFB proto in phase 5 |
+| Plugin | 2nd envelope type, 2nd dispatcher | one dispatcher | as A |
+| FFB firmware RAM | unaffected | **grows**: see below | unaffected until phase 5, then only by a reference |
+| Controller firmware | small generated code | carries ~730 lines of FFB types it never uses | small |
+| Releases | independent | a schema change touches both firmwares and the shared options file (`--error-on-unmatched`) | independent; the FFB side picks up changes when it chooses |
+| Gateway hosting inputs (phase 5) | needs an extra envelope then | free | one `import` + one field |
+| Shared small messages (log, device info) | duplicated (~20 lines) | shared | can share via a tiny common file if it matters |
+
+**The deciding cost of B is nanopb's static layout.** `Message` is a oneof, so
+nanopb makes it a union sized by its largest member. The FFB firmware places
+`Message` on task stacks in many places (`CommManager.cpp`, `Main.cpp`) and keeps
+long-lived copies (`CommManager::_state_message`, `ConfigManager::_temp_message`,
+`SerialManager::state_message`). An input config with static repeated fields
+(tens of elements, ~1–2 KB) would grow every one of those, plus the 1024-byte
+serial RX buffer, for a feature most FFB boards never use. Stack overflows in the
+realtime tasks are the likely symptom, and they're hard to trace back to a proto
+change.
+
+**Recommendation: C.** `diy_input_controller.proto` stands alone, with its own
+`InputControllerMessage` envelope on the controller's USB port. All type names
+carry the `InputController` prefix, so both files can later live in one
+compilation without clashes; set `option csharp_namespace` too. If phase 5
+happens, `diy_ffb_protocol.proto` imports it and adds one `Message` field for
+the input config. That field must not inline the config into the union: carry it
+as a separately decoded payload (for example a nanopb callback field) so the FFB
+`Message` stays its current size. Settle the exact mechanism in phase 5.
+
+### 10.2 Firmware code
+
+What's already duplicated or near-duplicate between the two firmwares:
+
+| Piece | FFB firmware | GripController today |
+|---|---|---|
+| USB string descriptor callback (product name on every interface string, MAC serial) | `ESP32/src/Main.cpp` | `GripController/src/Main.cpp`, copied |
+| 1200 bps → bootloader handler, `enableReboot(false)` | `ESP32/src/Main.cpp` | copied |
+| COBS + CRC16 framing | `SerialManager` + `MessageTools` | — (needed in phase 1) |
+| Shift-register reader | `GripReader` | — (phase 2 ports it) |
+| Version + `.ffbota` scripts | `ESP32/scripts/` | already shared via `../ESP32/scripts` |
+
+**Pros of sharing**
+- Fix once. The USB descriptor quirks and the COBS framing are exactly where the
+  subtle bugs have been (the .NET COBS encoder corrupted every frame ≥ 255 bytes;
+  Windows naming the device "TinyUSB HID"). Two copies drift.
+- Phase 5 becomes "link the library" instead of "port again".
+- One version of nanopb, PacketSerial and FastCRC across both.
+
+**Cons / costs**
+- **One platform only.** Both firmwares build on arduino-esp32 3.3.12 (the FFB
+  legacy 2.0.17 envs were removed 2026-12), so shared libs target 3.3.12 and
+  nothing else. Keep it that way: a new board env goes on the same platform.
+- **The FFB framing is bound to the FFB protocol.** `SerialManager` and
+  `MessageTools` take `const Message &` and include `diy_ffb_protocol.pb.h`.
+  Sharing them means splitting a byte-level layer (COBS + CRC, frames in/out)
+  from the message layer. That is a refactor of working FFB code, so it needs a
+  hardware regression test on PCB 13.
+- **Realtime budget.** In the FFB firmware the element engine would run inside
+  the comm task. Its `poll()` must stay bounded: an AS5600 read at 100 kHz costs
+  ~0.3 ms.
+- **Ownership.** A change to a shared lib means rebuilding and testing both
+  firmwares.
+
+**Recommendation: share the low-level pieces, keep the apps separate.**
+- New top-level `firmware_libs/`, added to both projects with `lib_extra_dirs`.
+  It holds three PlatformIO libraries:
+  - **`DiyUsb`:** string descriptor callback, 1200 bps handler, identity setup
+    (VID/PID/product before `USB.begin()`).
+  - **`DiyFraming`:** COBS + CRC16 on byte buffers, no protobuf types.
+    `SerialManager`/`MessageTools` keep the `Message` encode/decode on top.
+  - **`InputElements`:** the element engine (sources, processors, output struct),
+    built for the InputController from day one but only linked into the FFB
+    firmware in phase 5. Stays free of USB and protocol code (§9).
+- `DiyUsb` and `DiyFraming` are phase 0: small, already proven, and the
+  InputController needs them in phase 1 anyway.
+- **Not shared:** `CommManager`, `ConfigManager`, the FFB `Main.cpp`, the
+  InputController's `Main.cpp`. They differ in purpose, and keeping them apart is
+  what lets each firmware evolve on its own.
+- **Native tests:** `InputElements` and `DiyFraming` have no hardware
+  dependencies beyond thin wrappers, so they can run in the existing `[env:native]`
+  test setup (the COBS round trip with the 1–1600-byte payloads that caught the
+  .NET bug belongs there).
+
+## 11. Built-in configs (defaults and examples)
+
+Ship these as JSON in the plugin and one compiled-in default in the firmware:
+- **MD500 collective** (today's grip):
+  - 4 digital pins (8–11, active low, 5 ms) → buttons 0–3;
+  - AS5600 on bus 0 (SDA 1 / SCL 2, 100 kHz, internal pull-ups) → AxisProc
+    → axis X;
+  - ThresholdButton on 0.75/0.73 → button 4;
+  - identity `DIY-FFB-Grip-MD500-Collective` / `0x8230`.
+
+  This is also the firmware's first-boot default (§5.2).
+- **Warthog HOTAS grip:**
+  - ShiftRegChain with the PCB-13 settings (3 bytes, 500 kHz, MODE0);
+  - bits → buttons, with hat bits → HatMap.
+  - Pins must be re-chosen for the S3-Zero. PCB 13 uses CS 8 / SCK 9 / MISO 10,
+    which collide with the MD500 buttons but are fine on a dedicated board.
+  - Bit-to-button assignment: take the current PCB-13 mapping (bit *n* →
+    button 24 + *n*) as the starting point, then split out the hat bits.
+
+## 12. Open questions
+
+- **Exact 8-axis set** exposed by Joystick_ESP32S2 (§4).
+- **Warthog hat bits:** which of the 24 bits form the hats (read them from the
+  live view in phase 2).
+- **Does the HOTAS stay on PCB 13 once a dedicated controller exists?** If so,
+  phase 5 is worth doing; otherwise `GripReader` can be retired.
+
+## 13. Phasing
+
+| Phase | Scope | Exit criterion |
+|---|---|---|
+| **0** | Shared firmware libs (§10.2): extract `DiyFraming` and `DiyUsb` from the FFB firmware, switch the FFB main env to them | FFB firmware behaves unchanged on PCB 13 (protocol, HID name, 1200 bps flash) |
+| **1** | Rename `GripController/` → `InputController/`. Firmware core: element engine (DigitalPin, As5600, AxisProc, ThresholdButton, ButtonMap, HatMap), fixed 128/2/8 descriptor, `diy_input_controller.proto`, NVS storage + validation + safe mode, runtime identity, migration from the `grip` namespace, built-in MD500 default | MD500 grip flashed with keep-config behaves exactly as before (same buttons, axis, threshold, calibration kept); a corrupt config forces safe mode with USB alive; a 1200 bps re-flash works from safe mode |
+| **2** | ShiftRegChain (port of `GripReader`) + Warthog config on a dedicated S3-Zero | all 24 bits and both hats correct in `joy.cpl`; disconnecting the grip releases all buttons |
+| **3** | Plugin: scanner range + serial tracking, `InputControllerConnection`, minimal tab (info, identity, JSON import/export, live view, calibration commands), backups | change PID + name from the plugin → device re-enumerates, plugin finds it again by serial, config intact |
+| **4** | Full element editor UI with pin/conflict checks | build the MD500 config from scratch in the UI without touching JSON |
+| **5** (opt.) | FFB gateway links `InputElements` in place of `HAS_GRIP_SPI`; FFB proto imports the input config (§10.1) | PCB 13 HOTAS unchanged in behaviour, now configured from the plugin |
+| **later** | ADC, encoders, toggle/pulse, shift layers, more sensors, I2C mux | — |
+
+## 14. Risks / notes
+
+- **Bricking by config:** covered by §6. Test the safe-mode path explicitly
+  (inject a config that crashes in `begin()`) **on a board with a reachable BOOT
+  button** before trusting it inside a grip.
+- **Lost bindings** on identity change (§5.1) and on the move from today's grip
+  firmware. The descriptor changes from 5 buttons/1 axis to 128/2/8, so Windows
+  and games re-read it. Expect to rebind the MD500 grip once in phase 1.
+- **Changing the HID descriptor under the same PID:** Windows may keep stale
+  per-VID/PID data (name and calibration). If `joy.cpl` misbehaves after phase 1,
+  uninstall the device with its hidden children, or temporarily use a fresh PID
+  for a clean read.
+- **I2C without external pull-ups** stays at 100 kHz by default. Two AS5600s
+  per tick at 100 kHz is ~0.6 ms, still well inside the 4 ms tick.
+- **Shift-register electrical level:** the Warthog chain works directly on PCB 13
+  at 3.3 V GPIO. Check the S3-Zero wiring gives the grip the same supply voltage
+  before connecting it.
