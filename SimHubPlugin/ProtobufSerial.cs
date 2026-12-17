@@ -10,6 +10,9 @@ namespace ProtbufTest
     {
         public ProtobufSerial(string port_name, Int32 baud_rate) : base(port_name, baud_rate) {
         }
+        public ProtobufSerial(string port_name, Int32 baud_rate, int max_encoded_frame_size)
+            : base(port_name, baud_rate, 0x00, max_encoded_frame_size) {
+        }
         public delegate void MessageHandler(object sender, object message);
         public event MessageHandler OnMessage;
         private CancellationTokenSource cts = new CancellationTokenSource();

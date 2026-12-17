@@ -295,6 +295,12 @@
     </Compile>
     <Compile Include="Tools.cs" />
     <Compile Include="UsbDeviceScanner.cs" />
+    <Compile Include="InputControllers\InputControllerBackupStore.cs" />
+    <Compile Include="InputControllers\InputControllerConnection.cs" />
+    <Compile Include="InputControllers\InputControllerManager.cs" />
+    <Compile Include="InputControllers\InputControllersControl.xaml.cs">
+      <DependentUpon>InputControllersControl.xaml</DependentUpon>
+    </Compile>
     <Compile Include="Flasher\Esp32S3Flasher.cs" />
     <Compile Include="Flasher\EspRomLoader.cs" />
     <Compile Include="Flasher\FirmwareImage.cs" />
@@ -318,6 +324,7 @@
     <Compile Include="TieredConfig\TieredConfigOrchestrator.cs" />
     <Compile Include="TieredConfig\TieredConfigTypes.cs" />
     <Compile Include="DiyFfbProtocol.cs" />
+    <Compile Include="DiyInputController.cs" />
     <Compile Include="FrameSerial.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
     <Compile Include="Properties\Resources.Designer.cs">
@@ -438,6 +445,10 @@
       <Generator>MSBuild:Compile</Generator>
       <SubType>Designer</SubType>
     </Page>
+    <Page Include="InputControllers\InputControllersControl.xaml">
+      <Generator>MSBuild:Compile</Generator>
+      <SubType>Designer</SubType>
+    </Page>
     <Page Include="SaveSelectionDialog.xaml">
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
@@ -489,7 +500,7 @@
 ilrepack /out:$(ProjectDir)bin\$(TargetFileName) /lib:"C:\Program Files (x86)\SimHub" /lib:"C:\Program Files (x86)\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8" "$(ProjectDir)obj\Release\$(TargetFileName)" "$(OutDir)Google.Protobuf.dll" "$(OutDir)COBS.NET.dll" "$(OutDir)NullFX.CRC.dll" "$(OutDir)System.IO.Ports.dll" "$(OutDir)System.Text.Json.dll" "$(OutDir)System.Threading.Tasks.Dataflow.dll"</PostBuildEvent>
   </PropertyGroup>
   <PropertyGroup>
-    <PreBuildEvent>protoc -I$(ProjectDir)\..\proto --csharp_out=$(ProjectDir) $(ProjectDir)\..\proto\diy_ffb_protocol.proto</PreBuildEvent>
+    <PreBuildEvent>protoc -I$(ProjectDir)\..\proto --csharp_out=$(ProjectDir) $(ProjectDir)\..\proto\diy_ffb_protocol.proto $(ProjectDir)\..\proto\diy_input_controller.proto</PreBuildEvent>
   </PropertyGroup>
   <Target Name="EnsureNuGetPackageBuildImports" BeforeTargets="PrepareForBuild">
     <PropertyGroup>

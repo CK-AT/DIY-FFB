@@ -192,6 +192,7 @@ namespace DiyFfb
             uc_axis_config.OverrideChanged += RefreshAxisFunctionSelector;
             uc_function_config.SetGui(this, plugin);
             uc_axis_config.SetGui(this, plugin);
+            uc_input_controllers.Attach(plugin);
 
             for (FunctionID id = FunctionID.BrakePedal; id <= FunctionID.FlightStickCollective; id++)
             {

@@ -55,7 +55,8 @@ port (303A:1001), or a USB-UART bridge with auto-program wiring.";
             foreach (UsbPort p in UsbDeviceScanner.GetPorts(forceRefresh: true))
             {
                 string id = p.Vid >= 0 ? $"{p.Vid:X4}:{p.Pid:X4}" : "????:????";
-                Console.WriteLine($"{p.Com,-7} {id}  {p.Role,-8} {p.Label}");
+                string serial = p.UsbSerial != null ? $"  serial {p.UsbSerial}" : "";
+                Console.WriteLine($"{p.Com,-7} {id}  {p.Role,-8} {p.Label}{serial}");
             }
             return 0;
         }

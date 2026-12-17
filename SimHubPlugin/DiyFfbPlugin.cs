@@ -16,6 +16,7 @@ using System.Net.Sockets;
 using System.Threading;
 using System.Windows.Media;
 using DiyFfb.GraphEditor;
+using DiyFfb.InputControllers;
 using DiyFfb.Msfs;
 using DiyFfb.TieredConfig;
 using Windows.UI.Notifications;
@@ -988,6 +989,7 @@ namespace DiyFfb
             this.SaveCommonSettings("GeneralSettings", Settings);
 
             StopGatewayAutoReconnect();
+            InputControllers?.Dispose();
             StopXPlaneUdpReceiver();
             // Plan 19: stop the in-process MSFS client (no-op if never started).
             StopMsfsClient();
@@ -1066,6 +1068,13 @@ namespace DiyFfb
             UsbPort port = UsbDeviceScanner.GetPorts()
                 .FirstOrDefault(p => string.Equals(p.Com, portName, StringComparison.OrdinalIgnoreCase));
             if (port == null)
+            {
+                return null;
+            }
+
+            // COM numbers get reused: a saved name that now belongs to an input
+            // controller is that controller's connection (Plan 30), not the gateway.
+            if (port.Role == UsbPortRole.InputController)
             {
                 return null;
             }
@@ -4583,6 +4592,34 @@ namespace DiyFfb
             return new GatewaySuspension(this, wasOpen);
         }
 
+        /// <summary>InputController links (Plan 30), one per board, separate from the gateway.</summary>
+        public InputControllerManager InputControllers { get; private set; }
+
+        private void StartInputControllers()
+        {
+            if (InputControllers != null)
+            {
+                return;
+            }
+            // Backups live in their own settings file, keyed by USB serial: they
+            // outlive profile resets and are never part of GeneralSettings exports.
+            var backups = new InputControllerBackupStore(
+                () => this.ReadCommonSettings<Dictionary<string, InputControllerBackup>>(
+                    "InputControllerBackups", () => new Dictionary<string, InputControllerBackup>()),
+                snapshot => this.SaveCommonSettings("InputControllerBackups", snapshot));
+            InputControllers = new InputControllerManager(backups);
+            InputControllers.Start();
+        }
+
+        /// <summary>
+        /// Releases the InputController ports for a USB flash, like
+        /// <see cref="SuspendGateway"/>; they reconnect after the handle is disposed.
+        /// </summary>
+        public IDisposable SuspendInputControllers()
+        {
+            return InputControllers?.Suspend();
+        }
+
         private sealed class GatewaySuspension : IDisposable
         {
             private DiyFfbPlugin plugin;
@@ -5160,6 +5197,7 @@ namespace DiyFfb
             }
 
             StartGatewayAutoReconnect();
+            StartInputControllers();
             StartXPlaneUdpReceiver();
             // Plan 19/23: single MSFS transport — the pure-C# in-process
             // SimConnect client.

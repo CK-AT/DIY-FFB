@@ -4,6 +4,7 @@
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" 
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008" 
              xmlns:local="clr-namespace:DiyFfb"
+             xmlns:ic="clr-namespace:DiyFfb.InputControllers"
              xmlns:styles="clr-namespace:SimHub.Plugins.Styles;assembly=SimHub.Plugins" mc:Ignorable="d" 
              xmlns:ui="clr-namespace:SimHub.Plugins.UI;assembly=SimHub.Plugins" 
              xmlns:controls="clr-namespace:MahApps.Metro.Controls;assembly=MahApps.Metro"
@@ -61,6 +62,14 @@
                                 <GeometryDrawing Brush="White" Geometry="M5,11L6.5,6.5H17.5L19,11M17.5,16A1.5,1.5 0 0,1 16,14.5A1.5,1.5 0 0,1 17.5,13A1.5,1.5 0 0,1 19,14.5A1.5,1.5 0 0,1 17.5,16M6.5,16A1.5,1.5 0 0,1 5,14.5A1.5,1.5 0 0,1 6.5,13A1.5,1.5 0 0,1 8,14.5A1.5,1.5 0 0,1 6.5,16M18.92,6C18.72,5.42 18.16,5 17.5,5H6.5C5.84,5 5.28,5.42 5.08,6L3,12V20A1,1 0 0,0 4,21H5A1,1 0 0,0 6,20V19H18V20A1,1 0 0,0 19,21H20A1,1 0 0,0 21,20V12L18.92,6Z" />
                             </DrawingGroup>
                         </DrawingGroup>
+                    </DrawingGroup>
+                </DrawingImage.Drawing>
+            </DrawingImage>
+            <DrawingImage x:Key="JoystickSymbol">
+                <DrawingImage.Drawing>
+                    <DrawingGroup ClipGeometry="M0,0 V24 H24 V0 H0 Z">
+                        <!-- Knob, stick and base. -->
+                        <GeometryDrawing Brush="White" Geometry="M12,1A3.5,3.5 0 1,1 12,8A3.5,3.5 0 1,1 12,1Z M11,7.5H13V16H11Z M4,16H20A1,1 0 0,1 21,17V21A1,1 0 0,1 20,22H4A1,1 0 0,1 3,21V17A1,1 0 0,1 4,16Z" />
                     </DrawingGroup>
                 </DrawingImage.Drawing>
             </DrawingImage>
@@ -423,6 +432,19 @@
                     </Setter>
                 </Style>
             </TabControl.Resources>
+            <!-- Own template instead of the default TabPanel: when the headers wrap
+                 onto two rows, TabPanel moves the selected tab's row next to the
+                 content, so the rows swap on every click. WrapPanel keeps them fixed.
+                 Set here (not as a Style in Resources) so the nested TabControls keep
+                 their own templates. -->
+            <TabControl.Template>
+                <ControlTemplate TargetType="TabControl">
+                    <DockPanel Background="{TemplateBinding Background}">
+                        <WrapPanel DockPanel.Dock="Top" IsItemsHost="True"/>
+                        <ContentPresenter ContentSource="SelectedContent"/>
+                    </DockPanel>
+                </ControlTemplate>
+            </TabControl.Template>
             <TabControl.Background>
                 <SolidColorBrush Color="#FF252525" Opacity="0"/>
             </TabControl.Background>
@@ -438,7 +460,7 @@
                 <Border CornerRadius="5,5,5,5" Margin="0,3,0,0">
                     <StackPanel Grid.RowSpan="3" Grid.ColumnSpan="4">
                         <Canvas x:Name="canvas_Header_Tab" Height="6" Background="#00333333" RenderTransformOrigin="0.5,0.5" Grid.Row="2" Grid.ColumnSpan="3" Margin="0,1,0,1" >
-                            <Line x:Name="Line_H_HeaderTab" X1="2" Y1="3" X2="796" Y2="3" Stroke="{DynamicResource AccentColorBrush}" StrokeThickness="2" StrokeEndLineCap="Round" StrokeStartLineCap="Round" />
+                            <Line x:Name="Line_H_HeaderTab" X1="2" Y1="3" X2="890" Y2="3" Stroke="{DynamicResource AccentColorBrush}" StrokeThickness="2" StrokeEndLineCap="Round" StrokeStartLineCap="Round" />
                         </Canvas>
                         <StackPanel Grid.RowSpan="3" Orientation="Horizontal" Grid.ColumnSpan="4" Height="1002">
                             <TabControl ItemsSource="{Binding functions}" x:Name="tc_function_selection" TabStripPlacement="Left" SelectionChanged="OnFunctionSelectionChanged" HorizontalContentAlignment="Left" FlowDirection="RightToLeft" Width="110" VerticalAlignment="Top" Height="998">
@@ -1006,6 +1028,27 @@
                                 </StackPanel>
                             </StackPanel>
                         </StackPanel>
+                    </StackPanel>
+                </Border>
+            </TabItem>
+            <!-- Plan 30: icon-only header, because the four text headers already fill
+                 the 820 px strip and a fifth would wrap it onto a second row. -->
+            <TabItem x:Name="Tab_InputControllers" Height="40" Padding="0,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Top" ToolTip="Input Controllers">
+                <TabItem.Header>
+                    <Border Height="40" Margin="0,0,0,0" Padding="6,0,6,0">
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                            <Image Width="24" Height="24" Source="{StaticResource JoystickSymbol}" Margin="0,5,0,5" VerticalAlignment="Center" />
+                            <Label Content="INPUT"  FontFamily="Arial Black" FontSize="26" Height="40" Width="99" Padding="0,0,0,0" RenderTransformOrigin="0,0" HorizontalContentAlignment="Center" VerticalContentAlignment="Center"  />
+                        </StackPanel>
+                    </Border>
+                </TabItem.Header>
+                <Border HorizontalAlignment="Left" VerticalAlignment="Top" Width="810" CornerRadius="5,5,5,5" Margin="0,3,0,0">
+                    <StackPanel>
+                        <Canvas Height="6" Background="#00333333" HorizontalAlignment="Left" Margin="0,1,0,1">
+                            <Line X1="2" Y1="3" X2="808" Y2="3" Stroke="{DynamicResource AccentColorBrush}" StrokeThickness="2" StrokeEndLineCap="Round" StrokeStartLineCap="Round" />
+                        </Canvas>
+                        <TextBlock Text="INPUT CONTROLLERS" FontFamily="Arial Black" FontSize="20" Foreground="White" Margin="4,0,0,4"/>
+                        <ic:InputControllersControl x:Name="uc_input_controllers"/>
                     </StackPanel>
                 </Border>
             </TabItem>

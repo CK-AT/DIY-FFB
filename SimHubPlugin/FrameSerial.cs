@@ -158,9 +158,13 @@ namespace ProtbufTest
         private int _queued_frames;
         private long _dropped_frames;
 
-        public FrameSerial(string port_name, Int32 baud_rate, byte break_char = 0x00) : base(port_name, baud_rate) {
+        /// <param name="max_encoded_frame_size">Frame limit for this port. The gateway default
+        /// fits its 1024-byte RX buffer; the InputController's largest config is ~4.9 KB
+        /// (nanopb InputControllerMessage_size), so its connection passes more.</param>
+        public FrameSerial(string port_name, Int32 baud_rate, byte break_char = 0x00,
+                           int max_encoded_frame_size = MaxEncodedFrameSize) : base(port_name, baud_rate) {
             _break_char = break_char;
-            _decoder = new CobsFrameDecoder(MaxEncodedFrameSize, break_char);
+            _decoder = new CobsFrameDecoder(max_encoded_frame_size, break_char);
             _enqueue_frame = EnqueueFrame;
         }
 

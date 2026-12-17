@@ -243,11 +243,18 @@ namespace DiyFfb.Flasher
 
         private static bool IsAppRole(UsbPortRole role)
         {
-            return role == UsbPortRole.Gateway || role == UsbPortRole.Axis || role == UsbPortRole.Grip;
+            return role == UsbPortRole.Gateway || role == UsbPortRole.Axis || role == UsbPortRole.InputController;
         }
 
         private static bool SameDevice(UsbPort a, UsbPort b)
         {
+            // Controllers: the serial when both have one. Their PID is configurable,
+            // so two may share an index, and a factory reset moves one back to 0x8230.
+            if (a.Role == UsbPortRole.InputController && b.Role == UsbPortRole.InputController
+                && a.UsbSerial != null && b.UsbSerial != null)
+            {
+                return a.UsbSerial == b.UsbSerial;
+            }
             return a.Role == b.Role && a.Index == b.Index;
         }
 

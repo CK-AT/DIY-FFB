@@ -84,7 +84,7 @@ namespace DiyFfb
 
         private static bool IsAppPort(UsbPort port)
         {
-            return port.Role == UsbPortRole.Gateway || port.Role == UsbPortRole.Axis || port.Role == UsbPortRole.Grip;
+            return port.Role == UsbPortRole.Gateway || port.Role == UsbPortRole.Axis || port.Role == UsbPortRole.InputController;
         }
 
         private void ComboBox_Device_DropDownOpened(object sender, EventArgs e)
@@ -284,7 +284,7 @@ namespace DiyFfb
         private string BoardMismatch(UsbPort port, string board)
         {
             bool controllerFirmware = IsControllerFirmware(board);
-            if (port.Role == UsbPortRole.Grip)
+            if (port.Role == UsbPortRole.InputController)
             {
                 return controllerFirmware ? null : $"{port.Label} is an input controller, but this firmware is for {board}.";
             }
@@ -311,9 +311,10 @@ namespace DiyFfb
         private void Flash(UsbPort port, FirmwarePackage package, bool eraseNvs)
         {
             Log($"Flashing {package.Board} v{package.Version} to {port.Label}.");
-            // Release the gateway for the whole flash, including re-enumeration;
-            // disposing lets the plugin reconnect if it was connected before.
+            // Release the gateway and the input controller links for the whole
+            // flash, including re-enumeration; disposing lets the plugin reconnect.
             using (plugin?.SuspendGateway())
+            using (plugin?.SuspendInputControllers())
             {
                 var flasher = new Esp32S3Flasher(Log) { Progress = OnProgress };
                 flasher.Flash(port.Com, package.Image, new FlashOptions { EraseNvs = eraseNvs });

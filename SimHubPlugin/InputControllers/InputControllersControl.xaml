@@ -1,0 +1,168 @@
+<UserControl x:Class="DiyFfb.InputControllers.InputControllersControl"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:styles="clr-namespace:SimHub.Plugins.Styles;assembly=SimHub.Plugins"
+             mc:Ignorable="d" d:DesignWidth="800" d:DesignHeight="900"
+             IsVisibleChanged="OnIsVisibleChanged"
+             FontFamily="Arial" FontSize="11" Foreground="#FFE0E0E0">
+    <!-- Plan 30 phase 3: minimal Input Controllers tab. The element editor is phase 4. -->
+    <UserControl.Resources>
+        <Style x:Key="SectionTitle" TargetType="TextBlock">
+            <Setter Property="FontFamily" Value="Arial Black"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Margin" Value="0,0,0,4"/>
+            <Setter Property="Foreground" Value="White"/>
+        </Style>
+        <Style x:Key="Panel" TargetType="Border">
+            <Setter Property="Background" Value="#7F4E4E4E"/>
+            <Setter Property="CornerRadius" Value="5"/>
+            <Setter Property="Padding" Value="8,6,8,8"/>
+            <Setter Property="Margin" Value="0,0,0,6"/>
+        </Style>
+        <Style x:Key="Hint" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="10"/>
+            <Setter Property="Foreground" Value="#FFAAAAAA"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+        </Style>
+    </UserControl.Resources>
+
+    <Grid Margin="0,3,0,0">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="220"/>
+            <ColumnDefinition Width="6"/>
+            <ColumnDefinition Width="*"/>
+        </Grid.ColumnDefinitions>
+
+        <!-- Device list -->
+        <Border Grid.Column="0" Style="{StaticResource Panel}" VerticalAlignment="Top">
+            <StackPanel>
+                <TextBlock Text="CONTROLLERS" Style="{StaticResource SectionTitle}"/>
+                <ListBox x:Name="List_Devices" Height="320" Background="Transparent" BorderThickness="0"
+                         SelectionChanged="List_Devices_SelectionChanged"
+                         VirtualizingStackPanel.IsVirtualizing="True"
+                         ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <StackPanel Margin="0,2,0,4">
+                                <StackPanel Orientation="Horizontal">
+                                    <Ellipse Width="8" Height="8" Fill="{Binding StateBrush}" Margin="0,0,5,0" VerticalAlignment="Center"/>
+                                    <TextBlock Text="{Binding Name}" FontWeight="Bold" Foreground="White" MaxWidth="130" TextTrimming="CharacterEllipsis"/>
+                                    <Border Background="#FFB02020" CornerRadius="3" Padding="4,0,4,0" Margin="6,0,0,0"
+                                            Visibility="{Binding SafeModeVisibility}">
+                                        <TextBlock Text="SAFE MODE" FontSize="9" FontWeight="Bold" Foreground="White"/>
+                                    </Border>
+                                </StackPanel>
+                                <TextBlock Text="{Binding Detail}" FontSize="10" Foreground="#FFAAAAAA" Margin="13,1,0,0" TextTrimming="CharacterEllipsis"/>
+                            </StackPanel>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+                <TextBlock Style="{StaticResource Hint}" Margin="0,6,0,0"
+                           Text="Controllers on USB (VID 303B, PID 8230-823F) are found and connected automatically. Each board is remembered by its USB serial number, so it is found again after its PID or COM port changes."/>
+            </StackPanel>
+        </Border>
+
+        <ScrollViewer Grid.Column="2" VerticalScrollBarVisibility="Auto" MaxHeight="960">
+            <StackPanel x:Name="Panel_Detail" Margin="0,0,4,0">
+
+                <!-- Info -->
+                <Border Style="{StaticResource Panel}">
+                    <StackPanel>
+                        <TextBlock Text="DEVICE" Style="{StaticResource SectionTitle}"/>
+                        <TextBlock x:Name="Text_Status" TextWrapping="Wrap" Foreground="White" Margin="0,0,0,4"/>
+                        <Border x:Name="Border_SafeMode" Background="#A0B02020" CornerRadius="4" Padding="6,4,6,4" Margin="0,0,0,4" Visibility="Collapsed">
+                            <TextBlock x:Name="Text_SafeMode" TextWrapping="Wrap" Foreground="White"/>
+                        </Border>
+                        <TextBlock x:Name="Text_Info" FontFamily="Consolas" FontSize="11" TextWrapping="Wrap"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Identity -->
+                <Border Style="{StaticResource Panel}">
+                    <StackPanel>
+                        <TextBlock Text="USB IDENTITY" Style="{StaticResource SectionTitle}"/>
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="Product name" VerticalAlignment="Center" Width="75"/>
+                            <TextBox x:Name="TextBox_ProductName" Width="250" Height="22" MaxLength="48" VerticalContentAlignment="Center"/>
+                            <TextBlock Text="PID" VerticalAlignment="Center" Margin="12,0,6,0"/>
+                            <TextBox x:Name="TextBox_Pid" Width="60" Height="22" MaxLength="6" VerticalContentAlignment="Center"/>
+                            <styles:SHButtonPrimary x:Name="btn_apply_identity" Content="Apply identity" Click="btn_apply_identity_Click"
+                                                    Height="24" MinHeight="20" Padding="10,0,10,0" FontFamily="Arial" FontSize="10" VerticalContentAlignment="Center" Margin="10,0,0,0"/>
+                        </StackPanel>
+                        <TextBlock Foreground="#FFFFB040" FontSize="10" TextWrapping="Wrap" Margin="0,6,0,0"
+                                   Text="A new name or PID makes the controller restart as a new USB device: it gets a new COM port and a new joystick instance, and games lose their bindings for it. Windows also remembers the name per PID, so give each controller its own PID (0x8230-0x823F)."/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Config -->
+                <Border Style="{StaticResource Panel}">
+                    <StackPanel>
+                        <TextBlock Text="CONFIGURATION" Style="{StaticResource SectionTitle}"/>
+                        <WrapPanel>
+                            <styles:SHButtonPrimary x:Name="btn_export_json" Content="Export JSON" Click="btn_export_json_Click" Height="24" MinHeight="20" Padding="10,0,10,0" FontFamily="Arial" FontSize="10" VerticalContentAlignment="Center" Margin="0,0,6,4"
+                                                    ToolTip="Save the config read from the device as JSON."/>
+                            <styles:SHButtonPrimary x:Name="btn_import_json" Content="Import JSON" Click="btn_import_json_Click" Height="24" MinHeight="20" Padding="10,0,10,0" FontFamily="Arial" FontSize="10" VerticalContentAlignment="Center" Margin="0,0,6,4"
+                                                    ToolTip="Send a JSON config to the device. The device validates it and keeps its old config if it's rejected."/>
+                            <styles:SHButtonPrimary x:Name="btn_restore_backup" Content="Restore backup" Click="btn_restore_backup_Click" Height="24" MinHeight="20" Padding="10,0,10,0" FontFamily="Arial" FontSize="10" VerticalContentAlignment="Center" Margin="0,0,6,4"
+                                                    ToolTip="Send the last config the plugin read from this board (by USB serial number)."/>
+                            <styles:SHButtonPrimary x:Name="btn_reload" Content="Reload" Click="btn_reload_Click" Height="24" MinHeight="20" Padding="10,0,10,0" FontFamily="Arial" FontSize="10" VerticalContentAlignment="Center" Margin="0,0,6,4"
+                                                    ToolTip="Read info and config from the device again."/>
+                            <styles:SHButtonPrimary x:Name="btn_clear_config" Content="Clear config" Click="btn_clear_config_Click" Height="24" MinHeight="20" Padding="10,0,10,0" FontFamily="Arial" FontSize="10" VerticalContentAlignment="Center" Margin="0,0,6,4"
+                                                    ToolTip="Erase the stored config: built-in default and default identity. Also leaves safe mode."/>
+                            <styles:SHButtonPrimary x:Name="btn_reboot" Content="Reboot" Click="btn_reboot_Click" Height="24" MinHeight="20" Padding="10,0,10,0" FontFamily="Arial" FontSize="10" VerticalContentAlignment="Center" Margin="0,0,6,4"/>
+                        </WrapPanel>
+                        <TextBlock x:Name="Text_Backup" Style="{StaticResource Hint}" Margin="0,2,0,0"/>
+                        <TextBlock x:Name="Text_Result" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Calibration -->
+                <Border Style="{StaticResource Panel}">
+                    <StackPanel>
+                        <TextBlock Text="CALIBRATION" Style="{StaticResource SectionTitle}"/>
+                        <StackPanel Orientation="Horizontal">
+                            <ComboBox x:Name="Combo_AxisProc" Width="230" Height="22" Margin="0,0,6,4" FontSize="10"/>
+                            <styles:SHButtonPrimary x:Name="btn_reset_calibration" Content="Reset calibration" Click="btn_reset_calibration_Click" Height="24" MinHeight="20" Padding="10,0,10,0" FontFamily="Arial" FontSize="10" VerticalContentAlignment="Center" Margin="0,0,6,4"/>
+                            <styles:SHButtonPrimary x:Name="btn_save_calibration" Content="Save calibration" Click="btn_save_calibration_Click" Height="24" MinHeight="20" Padding="10,0,10,0" FontFamily="Arial" FontSize="10" VerticalContentAlignment="Center" Margin="0,0,6,4"/>
+                        </StackPanel>
+                        <TextBlock Style="{StaticResource Hint}"
+                                   Text="Reset switches the selected axis to auto-calibration and starts over (not saved). Sweep each axis end to end, then Save writes every measured range into the config as stored calibration."/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Live view -->
+                <Border Style="{StaticResource Panel}">
+                    <StackPanel>
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="LIVE VIEW" Style="{StaticResource SectionTitle}"/>
+                            <CheckBox x:Name="Check_Live" Content="Stream" IsChecked="True" Margin="12,0,0,4" VerticalAlignment="Center"
+                                      Foreground="#FFE0E0E0" ToolTip="Stream the device state while this tab is open."/>
+                            <TextBlock x:Name="Text_LiveStatus" Style="{StaticResource Hint}" Margin="12,0,0,4" VerticalAlignment="Center"/>
+                        </StackPanel>
+                        <TextBlock x:Name="Text_LiveElements" FontFamily="Consolas" FontSize="11" TextWrapping="NoWrap"/>
+                        <TextBlock x:Name="Label_ShiftChains" Text="Shift chains (top: wire level as clocked in, bottom: debounced pressed)" Style="{StaticResource Hint}" Margin="0,6,0,2"/>
+                        <StackPanel x:Name="Panel_ShiftChains"/>
+                        <TextBlock Text="Buttons (HID, 1-based as in joy.cpl)" Style="{StaticResource Hint}" Margin="0,6,0,2"/>
+                        <UniformGrid x:Name="Grid_Buttons" Columns="16" HorizontalAlignment="Left"/>
+                        <TextBlock Text="Axes and hats" Style="{StaticResource Hint}" Margin="0,6,0,2"/>
+                        <StackPanel x:Name="Panel_Axes"/>
+                        <TextBlock x:Name="Text_Hats" FontFamily="Consolas" FontSize="11" Margin="0,2,0,0"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Log -->
+                <Border Style="{StaticResource Panel}">
+                    <StackPanel>
+                        <TextBlock Text="LOG" Style="{StaticResource SectionTitle}"/>
+                        <ListBox x:Name="List_Log" Height="140" Background="Transparent" BorderThickness="0"
+                                 FontFamily="Consolas" FontSize="10" Foreground="#FFE0E0E0"
+                                 VirtualizingStackPanel.IsVirtualizing="True" VirtualizingStackPanel.VirtualizationMode="Recycling"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"/>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</UserControl>
