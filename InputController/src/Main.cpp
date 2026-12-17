@@ -36,9 +36,7 @@ constexpr uint32_t kStreamMinMs = 20;
 constexpr uint32_t kStreamMaxMs = 1000;
 constexpr uint32_t kStreamKeepAliveMs = 5000;   // plugin resends START_STREAM within this
 constexpr uint32_t kRestartDelayMs = 250;       // let the last reply leave before a restart
-// A host that has the port open but stopped reading gets its frame cut after
-// this long without progress, instead of stalling the HID tick.
-constexpr uint32_t kTxStallUs = 20000;
+// CDC TX waiting/stall handling lives in DiyFraming::FrameStream::send.
 
 constexpr size_t kMaxFrame = codec::kMaxFramePayload;
 
@@ -55,40 +53,6 @@ Joystick_ joystick(JOYSTICK_DEFAULT_REPORT_ID, JOYSTICK_TYPE_GAMEPAD, ie::kButto
                    true, true,           // rudder, throttle
                    false, false, false); // accelerator, brake, steering
 
-// ---- CDC writer ----------------------------------------------------------------------
-// DiyUsb runs the CDC port with a 0 ms TX timeout so an unread port can never
-// block the HID loop. With TinyUSB's 64-byte TX FIFO that makes one write()
-// deliver only what fits right now, which would cut every frame larger than
-// ~128 bytes (config, info). This adapter keeps writing while the host makes
-// progress and gives up after kTxStallUs without any.
-class CdcStream : public Stream {
-  public:
-    int available() override { return DiyUsb::cdc().available(); }
-    int read() override { return DiyUsb::cdc().read(); }
-    int peek() override { return DiyUsb::cdc().peek(); }
-    void flush() override {}
-    size_t write(uint8_t b) override { return write(&b, 1); }
-    size_t write(const uint8_t *buf, size_t len) override {
-        USBCDC &cdc = DiyUsb::cdc();
-        size_t done = 0;
-        uint32_t last_progress = micros();
-        while (done < len) {
-            if (!cdc) break;  // host closed the port (DTR low)
-            size_t n = cdc.write(buf + done, len - done);
-            if (n > 0) {
-                done += n;
-                last_progress = micros();
-            } else if ((micros() - last_progress) > kTxStallUs) {
-                break;
-            } else {
-                delayMicroseconds(50);
-            }
-        }
-        return done;
-    }
-};
-
-CdcStream cdc_stream;
 DiyFraming::FrameStreamWithBuffers<kMaxFrame> frame_link;
 
 // ---- State -------------------------------------------------------------------------
@@ -526,7 +490,7 @@ void setup() {
     DiyUsb::begin_cdc(2 * kMaxFrame, 5);
     DiyUsb::start(board::kUsbVid, (uint16_t)running_identity.pid, running_identity.product_name,
                   board::kUsbManufacturer);
-    frame_link.begin(&cdc_stream, on_frame, nullptr);
+    frame_link.begin(&DiyUsb::cdc(), on_frame, nullptr);
 
     // 4. Only now the configured hardware.
     if (!safe_mode) engine.begin(candidate, hal);
