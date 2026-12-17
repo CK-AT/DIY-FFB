@@ -68,6 +68,15 @@ namespace DiyFfb
 
         internal vJoyInterfaceWrap.vJoy joystick;
 
+        // AxisState/GatewayState arrive every 10 ms per axis. They are handled on the
+        // serial reader thread; only the newest sample per axis is kept here and the
+        // UI controls are refreshed from it by stateUiTimer (~30 Hz), which also runs
+        // the axis online timeouts.
+        private const int StateUiRefreshMs = 33;
+        private System.Windows.Threading.DispatcherTimer stateUiTimer;
+        private readonly AxisState[] pendingAxisStates = new AxisState[(int)AxisID._8 + 1];
+        private GatewayState pendingGatewayState;
+
         private readonly SolidColorBrush defaultcolor = new SolidColorBrush(Colors.White);
         private readonly SolidColorBrush lightcolor = new SolidColorBrush(Color.FromRgb(0xD8, 0xE6, 0xFF));
 
@@ -80,6 +89,20 @@ namespace DiyFfb
         private bool PersistConfig => persistConfigModifier;
 
         private const int UiLogMaxEntries = 200;
+        // Log lines from any thread are queued here and added to UiLogEntries in one
+        // batch per stateUiTimer tick, so a device log flood can't swamp the UI thread
+        // (one Add + ScrollIntoView layout pass per line). Bounded: overflow is counted
+        // and reported as a single "dropped" line.
+        private const int PendingUiLogCap = 2000;
+        private sealed class PendingUiLog
+        {
+            public UiLogEntry Entry;
+            public AxisLogMessage AxisLog;
+            public GatewayLogMessage GatewayLog;
+        }
+        private readonly System.Collections.Concurrent.ConcurrentQueue<PendingUiLog> pendingUiLogs = new System.Collections.Concurrent.ConcurrentQueue<PendingUiLog>();
+        private int pendingUiLogCount;
+        private int droppedUiLogCount;
         private const int MaxWifiCredentialLength = 63;
         private const string OtaInfoUrlDefault = "https://github.com/CK-AT/DIY-FFB/raw/refs/heads/main/OTA/update_info.json";
 
@@ -180,7 +203,7 @@ namespace DiyFfb
 
             for (AxisID id = AxisID._1; id <= AxisID._8; id++)
             {
-                Axis axis = new Axis(id);
+                Axis axis = new Axis(id, Dispatcher);
                 axis.Config = AxisConfigControl.GetDefaultConfig(id);
                 axis.OnlineStateChanged += OnOnlineStateChange;
                 axis.RequestDispatcher = EnqueueAxisRequest;
@@ -188,6 +211,15 @@ namespace DiyFfb
             }
 
             axisRequestQueue = new AxisRequestQueue(this);
+
+            // Input priority: above Background (so ordinary UI work can't starve the
+            // timeouts and state refresh), below Render.
+            stateUiTimer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Input)
+            {
+                Interval = TimeSpan.FromMilliseconds(StateUiRefreshMs)
+            };
+            stateUiTimer.Tick += OnStateUiTimerTick;
+            stateUiTimer.Start();
 
             UpdateUploadButtonLabels();
             InitializeLogSourceFilters();
@@ -2227,27 +2259,41 @@ namespace DiyFfb
 
         private void ClearUiLog()
         {
+            // Never block the caller on the UI thread (callers include thread-pool
+            // continuations; a blocked pool starves the serial reader).
             if (!Dispatcher.CheckAccess())
             {
-                Dispatcher.Invoke(ClearUiLog);
+                Dispatcher.BeginInvoke(new Action(ClearUiLog));
                 return;
             }
 
+            while (pendingUiLogs.TryDequeue(out _))
+            {
+                Interlocked.Decrement(ref pendingUiLogCount);
+            }
+            Interlocked.Exchange(ref droppedUiLogCount, 0);
             UiLogEntries.Clear();
         }
 
         private void SetDebugOutput(string message, UiLogLevel level = UiLogLevel.Info)
         {
-            if (!Dispatcher.CheckAccess())
-            {
-                Dispatcher.Invoke(() => SetDebugOutput(message, level));
-                return;
-            }
-
             string resolvedMessage = (message ?? string.Empty).TrimEnd('\r', '\n');
-            if (TextBlock_Status != null)
+            if (Dispatcher.CheckAccess())
             {
-                TextBlock_Status.Text = resolvedMessage;
+                if (TextBlock_Status != null)
+                {
+                    TextBlock_Status.Text = resolvedMessage;
+                }
+            }
+            else
+            {
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (TextBlock_Status != null)
+                    {
+                        TextBlock_Status.Text = resolvedMessage;
+                    }
+                }));
             }
 
             if (string.IsNullOrWhiteSpace(resolvedMessage))
@@ -2258,11 +2304,19 @@ namespace DiyFfb
             AppendUiLog(resolvedMessage, level, UiLogSourceKind.Plugin, null);
         }
 
+        // Any thread. The line shows up with the next stateUiTimer tick (<= ~33 ms).
         private void AppendUiLog(string message, UiLogLevel level, UiLogSourceKind sourceKind, int? sourceId)
         {
-            if (!Dispatcher.CheckAccess())
+            EnqueueUiLog(message, level, sourceKind, sourceId, null, null);
+        }
+
+        private void EnqueueUiLog(string message, UiLogLevel level, UiLogSourceKind sourceKind, int? sourceId,
+            AxisLogMessage axisLog, GatewayLogMessage gatewayLog)
+        {
+            if (Interlocked.Increment(ref pendingUiLogCount) > PendingUiLogCap)
             {
-                Dispatcher.Invoke(() => AppendUiLog(message, level, sourceKind, sourceId));
+                Interlocked.Decrement(ref pendingUiLogCount);
+                Interlocked.Increment(ref droppedUiLogCount);
                 return;
             }
 
@@ -2271,18 +2325,61 @@ namespace DiyFfb
                 Time = DateTime.Now.ToString("HH:mm:ss"),
                 Level = level.ToString().ToUpperInvariant(),
                 Source = BuildSourceLabel(sourceKind, sourceId),
-                Message = (message ?? string.Empty).TrimEnd('\r', '\n')
+                Message = (message ?? string.Empty).TrimEnd('\r', '\n'),
+                SourceKind = sourceKind,
+                SourceId = sourceId,
             };
-            entry.SourceKind = sourceKind;
-            entry.SourceId = sourceId;
+            pendingUiLogs.Enqueue(new PendingUiLog { Entry = entry, AxisLog = axisLog, GatewayLog = gatewayLog });
+        }
 
-            UiLogEntries.Add(entry);
+        // UI thread (stateUiTimer). Drains everything queued since the last tick, but
+        // only materializes the newest UiLogMaxEntries lines; one scroll per batch.
+        private void FlushPendingUiLogs()
+        {
+            if (Volatile.Read(ref pendingUiLogCount) == 0 && Volatile.Read(ref droppedUiLogCount) == 0)
+            {
+                return;
+            }
+
+            var batch = new List<UiLogEntry>();
+            while (pendingUiLogs.TryDequeue(out PendingUiLog item))
+            {
+                Interlocked.Decrement(ref pendingUiLogCount);
+                if (item.AxisLog != null) UpdateOtaAxisLog(item.AxisLog);
+                if (item.GatewayLog != null) UpdateOtaGatewayLog(item.GatewayLog);
+                batch.Add(item.Entry);
+            }
+
+            int dropped = Interlocked.Exchange(ref droppedUiLogCount, 0);
+            if (dropped > 0)
+            {
+                batch.Add(new UiLogEntry
+                {
+                    Time = DateTime.Now.ToString("HH:mm:ss"),
+                    Level = UiLogLevel.Warning.ToString().ToUpperInvariant(),
+                    Source = BuildSourceLabel(UiLogSourceKind.Plugin, null),
+                    Message = $"{dropped} log lines dropped (log flood)",
+                    SourceKind = UiLogSourceKind.Plugin,
+                    SourceId = null,
+                });
+            }
+
+            if (batch.Count == 0)
+            {
+                return;
+            }
+
+            int skip = Math.Max(0, batch.Count - UiLogMaxEntries);
+            for (int i = skip; i < batch.Count; i++)
+            {
+                UiLogEntries.Add(batch[i]);
+            }
             while (UiLogEntries.Count > UiLogMaxEntries)
             {
                 UiLogEntries.RemoveAt(0);
             }
 
-            ListBox_UiLog?.ScrollIntoView(entry);
+            ListBox_UiLog?.ScrollIntoView(batch[batch.Count - 1]);
         }
 
         private static string BuildSourceLabel(UiLogSourceKind kind, int? id)
@@ -2430,36 +2527,78 @@ namespace DiyFfb
                 return;
             }
 
-            Dispatcher.Invoke(() => HandleMessage(port, msg));
+            // High-rate state messages stay on the serial reader thread (no UI
+            // round-trip per message); see HandleAxisState / ProcessGatewayState.
+            switch (msg.PayloadCase)
+            {
+                case Message.PayloadOneofCase.AxisState:
+                    HandleAxisState(port, msg.AxisState);
+                    return;
+                case Message.PayloadOneofCase.GatewayState:
+                    ProcessGatewayState(port, msg.GatewayState);
+                    return;
+                // Log lines are batched into the UI by stateUiTimer (see EnqueueUiLog).
+                case Message.PayloadOneofCase.AxisLogMessage:
+                {
+                    var log = msg.AxisLogMessage;
+                    int? axisSourceId = log.AxisId != AxisID.AxisUndefined ? (int)log.AxisId : (int?)null;
+                    EnqueueUiLog(BuildAxisLogLine(log), MapLogLevel(log.Level), UiLogSourceKind.Axis, axisSourceId, log, null);
+                    return;
+                }
+                case Message.PayloadOneofCase.GatewayLogMessage:
+                {
+                    var log = msg.GatewayLogMessage;
+                    int? gatewaySourceId = log.GatewayId != GatewayID.GatewayUndefined ? (int)log.GatewayId : (int?)null;
+                    EnqueueUiLog(BuildGatewayLogLine(log), MapLogLevel(log.Level), UiLogSourceKind.Gateway, gatewaySourceId, null, log);
+                    return;
+                }
+            }
+
+            // Everything else is handled on the UI thread. BeginInvoke from this single
+            // reader thread keeps the messages in arrival order without stalling the reader.
+            Dispatcher.BeginInvoke(new Action(() => HandleMessage(port, msg)));
         }
 
+        private void OnStateUiTimerTick(object sender, EventArgs e)
+        {
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            foreach (var axis in axes.Values)
+            {
+                axis.CheckOnlineTimeout(now);
+            }
+
+            for (int i = 1; i < pendingAxisStates.Length; i++)
+            {
+                AxisState axisState = Interlocked.Exchange(ref pendingAxisStates[i], null);
+                if (axisState != null)
+                {
+                    uc_function_config.OnAxisStateUpdate(axisState);
+                    uc_axis_config.OnAxisStateUpdate(axisState);
+                }
+            }
+
+            GatewayState gatewayState = Interlocked.Exchange(ref pendingGatewayState, null);
+            if (gatewayState != null)
+            {
+                ApplyGatewayStateToUi(gatewayState);
+            }
+
+            FlushPendingUiLogs();
+        }
+
+        // UI thread only. AxisState, GatewayState and log messages never come through
+        // here (see OnMessage).
         private void HandleMessage(ProtobufSerial<Message> port, Message msg)
         {
             axisRequestQueue?.HandleResponse(msg);
             switch (msg.PayloadCase)
             {
-                case Message.PayloadOneofCase.AxisState:
-                    HandleAxisState(port, msg.AxisState);
-                    break;
-                case Message.PayloadOneofCase.GatewayState:
-                    ProcessGatewayState(port, msg.GatewayState);
-                    break;
                 case Message.PayloadOneofCase.AxisConfig:
                     RegisterAxisChannel(msg.AxisConfig.AxisId, port);
                     OnAxisConfigUpdate(msg.AxisConfig, fromEsp32: true);
                     break;
                 case Message.PayloadOneofCase.FunctionConfig:
                     OnFunctionConfigUpdate(msg.FunctionConfig, fromEsp32: true);
-                    break;
-                case Message.PayloadOneofCase.AxisLogMessage:
-                    int? axisSourceId = msg.AxisLogMessage.AxisId != AxisID.AxisUndefined ? (int)msg.AxisLogMessage.AxisId : (int?)null;
-                    AppendUiLog(BuildAxisLogLine(msg.AxisLogMessage), MapLogLevel(msg.AxisLogMessage.Level), UiLogSourceKind.Axis, axisSourceId);
-                    UpdateOtaAxisLog(msg.AxisLogMessage);
-                    break;
-                case Message.PayloadOneofCase.GatewayLogMessage:
-                    int? gatewaySourceId = msg.GatewayLogMessage.GatewayId != GatewayID.GatewayUndefined ? (int)msg.GatewayLogMessage.GatewayId : (int?)null;
-                    AppendUiLog(BuildGatewayLogLine(msg.GatewayLogMessage), MapLogLevel(msg.GatewayLogMessage.Level), UiLogSourceKind.Gateway, gatewaySourceId);
-                    UpdateOtaGatewayLog(msg.GatewayLogMessage);
                     break;
                 case Message.PayloadOneofCase.DeviceInfo:
                     UpdateOtaDeviceInfo(msg.DeviceInfo);
@@ -2484,13 +2623,19 @@ namespace DiyFfb
             }
         }
 
+        // Serial reader thread. Everything here must be thread-safe; UI controls are
+        // updated from the latest sample by OnStateUiTimerTick.
         private void HandleAxisState(ProtobufSerial<Message> port, AxisState axisState)
         {
             RegisterAxisChannel(axisState.AxisId, port);
-            uc_function_config.OnAxisStateUpdate(axisState);
-            uc_axis_config.OnAxisStateUpdate(axisState);
             UpdateVjoy(axisState);
             Plugin?.UpdateAxisState(axisState.AxisId, axisState.Position, axisState.Force);
+
+            int index = (int)axisState.AxisId;
+            if (index > 0 && index < pendingAxisStates.Length)
+            {
+                Volatile.Write(ref pendingAxisStates[index], axisState);
+            }
         }
 
         public void RequestStaticBalanceCalibration(AxisID axisId)
@@ -2651,8 +2796,10 @@ namespace DiyFfb
             TextBlock_VehicleTabVehicleId.ToolTip = string.IsNullOrWhiteSpace(carId) ? null : carId;
         }
 
+        // Called on the serial reader thread (vJoy SetAxis is a plain native call).
         private void UpdateVjoy(AxisState axisState)
         {
+            var joystick = this.joystick;
             if (joystick == null || Plugin == null || Plugin.Settings.vjoy_output_flag != 1)
             {
                 return;
@@ -2696,16 +2843,10 @@ namespace DiyFfb
             }
         }
 
+        // Serial reader thread: channel registration only (Axis.SerialChannel is
+        // thread-safe); the UI-facing part runs in ApplyGatewayStateToUi.
         private void ProcessGatewayState(ProtobufSerial<Message> port, GatewayState state)
         {
-            if (state.GatewayId != GatewayID.GatewayUndefined)
-            {
-                last_gateway_id = state.GatewayId;
-                if (seenGatewaySources.Add(state.GatewayId))
-                {
-                    AddLogSourceFilter(UiLogSourceKind.Gateway, (int)state.GatewayId, $"Gateway {(int)state.GatewayId}");
-                }
-            }
             for (AxisID axisId = AxisID._1; axisId <= AxisID._8; axisId++)
             {
                 int flag = 1 << ((int)axisId - 1);
@@ -2716,6 +2857,21 @@ namespace DiyFfb
                 else
                 {
                     axes[axisId].SerialChannel = null;
+                }
+            }
+
+            Volatile.Write(ref pendingGatewayState, state);
+        }
+
+        // UI thread, latest GatewayState only.
+        private void ApplyGatewayStateToUi(GatewayState state)
+        {
+            if (state.GatewayId != GatewayID.GatewayUndefined)
+            {
+                last_gateway_id = state.GatewayId;
+                if (seenGatewaySources.Add(state.GatewayId))
+                {
+                    AddLogSourceFilter(UiLogSourceKind.Gateway, (int)state.GatewayId, $"Gateway {(int)state.GatewayId}");
                 }
             }
 

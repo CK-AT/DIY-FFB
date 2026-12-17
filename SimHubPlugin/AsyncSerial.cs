@@ -4,14 +4,25 @@ using System.IO.Ports;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Threading.Tasks.Dataflow;
-using System.Linq;
 
 namespace ProtbufTest
 {
     public class AsyncSerial
     {
+        // Size of the single reusable read buffer the RX task reads into.
+        private const int ReadChunkSize = 4096;
+        // Upper bound on raw bytes held for ReceiveData/ReceiveDataTill. If nobody
+        // drains them the oldest chunks are dropped instead of growing forever.
+        private const int RawRxCapacity = 64 * 1024;
+
         SerialPort port;
-        BufferBlock<byte> rx_fifo = new BufferBlock<byte>();
+        // Raw receive path: whole read chunks, not single bytes. Subclasses that
+        // override OnDataReceived (FrameSerial) never feed it.
+        BufferBlock<byte[]> rx_fifo = new BufferBlock<byte[]>();
+        int rx_fifo_bytes = 0;
+        // Partially consumed chunk; only touched by the (single) raw consumer.
+        byte[] rx_pending;
+        int rx_pending_offset;
         CancellationTokenSource cts = new CancellationTokenSource();
         bool _auto_reconnect = false;
         private readonly object _write_lock = new object();
@@ -30,7 +41,7 @@ namespace ProtbufTest
         {
             port = new SerialPort(port_name, baud_rate);
         }
-        
+
         public bool Open(bool auto_reconnect=false)
         {
             _auto_reconnect=auto_reconnect;
@@ -55,6 +66,7 @@ namespace ProtbufTest
                 port.Open();
                 cts.Cancel();
                 cts = new CancellationTokenSource();
+                OnPortOpened();
                 Task.Run(async () => await RxTask(cts.Token));
             }
             catch (FileNotFoundException)
@@ -68,77 +80,125 @@ namespace ProtbufTest
             return true;
         }
 
-        private async Task RxTask(CancellationToken token)
+        /// <summary>Called after the port opened, before the RX task starts.</summary>
+        protected virtual void OnPortOpened() { }
+
+        /// <summary>
+        /// Called on the RX task for every chunk read from the port. The buffer is
+        /// reused for the next read, so copy what must be kept. The default feeds
+        /// the raw ReceiveData/ReceiveDataTill path.
+        /// </summary>
+        protected virtual void OnDataReceived(byte[] buffer, int count)
         {
-            while (!token.IsCancellationRequested)
+            var chunk = new byte[count];
+            Buffer.BlockCopy(buffer, 0, chunk, 0, count);
+            rx_fifo.Post(chunk);
+            if (Interlocked.Add(ref rx_fifo_bytes, count) > RawRxCapacity)
             {
-                try
+                // Nobody is keeping up: drop the oldest chunks.
+                while (Volatile.Read(ref rx_fifo_bytes) > RawRxCapacity && rx_fifo.TryReceive(out var old))
                 {
-                    var chunk = new byte[256];
-                    var num_bytes = await port.BaseStream.ReadAsync(chunk, 0, chunk.Length, token);
-                    foreach (var item in chunk.Take(num_bytes))
-                    {
-                        rx_fifo.Post(item);
-                    }
+                    Interlocked.Add(ref rx_fifo_bytes, -old.Length);
                 }
-                catch (Exception) { }
             }
         }
 
-        public async Task<byte[]> ReceiveData(int max_size=500, int timeout=30)
+        /// <summary>Reopens the port if it dropped and auto-reconnect was requested.</summary>
+        protected void EnsureOpenForReceive()
         {
             if (!port.IsOpen && _auto_reconnect)
             {
                 Open(true);
             }
+        }
+
+        private async Task RxTask(CancellationToken token)
+        {
+            var chunk = new byte[ReadChunkSize];
+            while (!token.IsCancellationRequested)
+            {
+                int num_bytes;
+                try
+                {
+                    num_bytes = await port.BaseStream.ReadAsync(chunk, 0, chunk.Length, token);
+                }
+                catch (Exception)
+                {
+                    // Port closed or device gone: back off instead of spinning on the exception.
+                    try { await Task.Delay(50, token); } catch (OperationCanceledException) { }
+                    continue;
+                }
+                if (token.IsCancellationRequested) break;
+                if (num_bytes <= 0) continue;
+                try
+                {
+                    OnDataReceived(chunk, num_bytes);
+                }
+                catch (Exception) { }
+            }
+        }
+
+        // Next raw byte, or -1 on timeout. Awaits only when the current chunk is used up.
+        private async Task<int> ReadRawByteAsync(TimeSpan timeout, CancellationToken token)
+        {
+            if (rx_pending == null || rx_pending_offset >= rx_pending.Length)
+            {
+                byte[] next;
+                try
+                {
+                    next = await rx_fifo.ReceiveAsync(timeout, token);
+                }
+                catch (TimeoutException)
+                {
+                    return -1;
+                }
+                Interlocked.Add(ref rx_fifo_bytes, -next.Length);
+                rx_pending = next;
+                rx_pending_offset = 0;
+            }
+            return rx_pending[rx_pending_offset++];
+        }
+
+        public async Task<byte[]> ReceiveData(int max_size=500, int timeout=30)
+        {
+            EnsureOpenForReceive();
             var ms = new MemoryStream();
             int num_bytes = 0;
-            // use timeout for the first byte but reduce to 2ms for successive bytes
+            // use timeout for the first byte but reduce to 3ms for successive bytes
             TimeSpan curr_timeout = TimeSpan.FromMilliseconds(timeout);
-            try
+            while (num_bytes < max_size)
             {
-                while (num_bytes < max_size)
-                {
-                    var item = await rx_fifo.ReceiveAsync(curr_timeout);
-                    ms.WriteByte(item);
-                    num_bytes++;
-                    curr_timeout = TimeSpan.FromMilliseconds(3);
-                }
-            } catch (TimeoutException)
-            {
-
+                int item = await ReadRawByteAsync(curr_timeout, CancellationToken.None);
+                if (item < 0) break;
+                ms.WriteByte((byte)item);
+                num_bytes++;
+                curr_timeout = TimeSpan.FromMilliseconds(3);
             }
             return ms.ToArray();
         }
 
         public async Task<byte[]> ReceiveDataTill(byte break_char = 0x00, int max_size = 500, CancellationToken token = new CancellationToken())
         {
-            if (!port.IsOpen && _auto_reconnect)
-            {
-                Open(true);
-            }
+            EnsureOpenForReceive();
             var ms = new MemoryStream();
             int num_bytes = 0;
-            bool break_char_received = false;
-            try
+            bool data_received = false;
+            while (num_bytes < max_size)
             {
-                while (num_bytes < max_size)
+                int item = await ReadRawByteAsync(Timeout.InfiniteTimeSpan, token);
+                if (item < 0) break;
+                if (item != break_char)
                 {
-                    var item = await rx_fifo.ReceiveAsync(token);
-                    if (item != 0)
-                    {
-                        ms.WriteByte(item);
-                        num_bytes++;
-                        break_char_received = true;
-                    }
-                    else if (break_char_received)
-                    {
-                        ms.WriteByte(item);
-                        break;
-                    }
+                    ms.WriteByte((byte)item);
+                    num_bytes++;
+                    data_received = true;
+                }
+                else if (data_received)
+                {
+                    ms.WriteByte((byte)item);
+                    break;
                 }
             }
-            catch (TimeoutException) { }
             return ms.ToArray();
         }
 

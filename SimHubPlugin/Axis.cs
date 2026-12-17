@@ -1,9 +1,11 @@
 using ProtbufTest;
 using System;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Threading;
 
 namespace DiyFfb
 {
@@ -12,12 +14,20 @@ namespace DiyFfb
         public event PropertyChangedEventHandler PropertyChanged;
         public delegate void OnlineStateChangedEventHandler(AxisID axis_id, bool new_online_state);
         public event OnlineStateChangedEventHandler OnlineStateChanged;
-        private CancellationTokenSource _cancellationTokenSource = new CancellationTokenSource();
+        // Online detection: every message from the axis refreshes _lastSeenTicks (cheap,
+        // any thread). The UI's timeout timer calls CheckOnlineTimeout() to drop axes
+        // that have been silent for longer than OnlineTimeout. Online/offline
+        // transitions (and their events) always run on the UI dispatcher.
+        public static readonly TimeSpan OnlineTimeout = TimeSpan.FromSeconds(1);
+        private static readonly long OnlineTimeoutTicks = (long)(Stopwatch.Frequency * OnlineTimeout.TotalSeconds);
+        private readonly Dispatcher _dispatcher;
+        private long _lastSeenTicks;
+        private int _onlineTransitionQueued;
         public AxisConfig Config { get; set; }
         public bool HasAxisConfig { get; set; }
         private AxisID _axisID;
         private string _axisName;
-        private ProtobufSerial<Message> _serial_channel;
+        private volatile ProtobufSerial<Message> _serial_channel;
         public ProtobufSerial<Message> SerialChannel
         {
             get
@@ -29,39 +39,89 @@ namespace DiyFfb
                 _serial_channel = value;
                 if (value != null)
                 {
-                    IsOnline = true;
+                    MarkSeen();
                 }
             }
         }
-        private bool isOnline;
+        private volatile bool isOnline;
         public bool IsOnline
         {
             get { return isOnline; }
             set
             {
+                if (value)
+                {
+                    // Arms the timeout: stays online for OnlineTimeout unless refreshed.
+                    Volatile.Write(ref _lastSeenTicks, Stopwatch.GetTimestamp());
+                }
                 if (isOnline != value)
                 {
                     isOnline = value;
                     PropertyChanged?.Invoke(this,
                         new PropertyChangedEventArgs(nameof(IsOnline)));
                     OnlineStateChanged?.Invoke(_axisID, isOnline);
-                    Random random = new Random();
-                    Task.Delay(400 + random.Next(0, 20) * 10).ContinueWith(t => RequestAxisConfig());
-                    Task.Delay(800 + random.Next(0, 20) * 10).ContinueWith(t => RequestFunctionConfig());
-                    Task.Delay(1200 + random.Next(0, 20) * 10).ContinueWith(t => RequestActiveFunction());
+                    if (value)
+                    {
+                        Random random = new Random();
+                        Task.Delay(400 + random.Next(0, 20) * 10).ContinueWith(t => RequestAxisConfig());
+                        Task.Delay(800 + random.Next(0, 20) * 10).ContinueWith(t => RequestFunctionConfig());
+                        Task.Delay(1200 + random.Next(0, 20) * 10).ContinueWith(t => RequestActiveFunction());
+                    }
                 }
-                if (value)
-                {
-                    _cancellationTokenSource.Cancel();
-                    _cancellationTokenSource = new CancellationTokenSource();
-                    Task.Delay(1000, _cancellationTokenSource.Token).ContinueWith(t => IsOnline = false, TaskContinuationOptions.NotOnCanceled);
-                }
-                else
+                if (!value)
                 {
                     _serial_channel = null;
                 }
             }
         }
+
+        /// <summary>
+        /// Records that the axis was heard from. Safe on any thread and allocation-free
+        /// while the axis is already online; an offline->online transition is marshalled
+        /// to the UI dispatcher.
+        /// </summary>
+        private void MarkSeen()
+        {
+            Volatile.Write(ref _lastSeenTicks, Stopwatch.GetTimestamp());
+            if (isOnline)
+            {
+                return;
+            }
+            if (_dispatcher == null || _dispatcher.CheckAccess())
+            {
+                IsOnline = true;
+                return;
+            }
+            if (Interlocked.CompareExchange(ref _onlineTransitionQueued, 1, 0) == 0)
+            {
+                _dispatcher.BeginInvoke(new Action(() =>
+                {
+                    Volatile.Write(ref _onlineTransitionQueued, 0);
+                    if (!isOnline && !IsTimedOut(Stopwatch.GetTimestamp()))
+                    {
+                        IsOnline = true;
+                    }
+                }));
+            }
+        }
+
+        private bool IsTimedOut(long now_ticks)
+        {
+            return now_ticks - Volatile.Read(ref _lastSeenTicks) > OnlineTimeoutTicks;
+        }
+
+        /// <summary>
+        /// Called periodically on the UI thread; takes the axis offline once it has
+        /// been silent for longer than OnlineTimeout.
+        /// </summary>
+        public void CheckOnlineTimeout(long now_ticks)
+        {
+            if (isOnline && IsTimedOut(now_ticks))
+            {
+                IsOnline = false;
+            }
+        }
+
         public bool SelectedToStore { get; set; }
         public bool SelectedToLoad { get; set; }
         public bool SelectableToLoad { get; set; }
@@ -77,8 +137,10 @@ namespace DiyFfb
             }
         }
 
-        public Axis(AxisID axis_id)
+        /// <param name="dispatcher">UI dispatcher that online-state changes are raised on.</param>
+        public Axis(AxisID axis_id, Dispatcher dispatcher = null)
         {
+            _dispatcher = dispatcher;
             _axisID = axis_id;
             _axisName = String.Format("Axis {0}", (int)ID);
         }

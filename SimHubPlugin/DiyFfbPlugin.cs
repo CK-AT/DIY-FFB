@@ -3026,11 +3026,12 @@ namespace DiyFfb
 
         // --- Axis position/force tracking for graph inputs ---
         // Keyed by the PHYSICAL AxisID (AxisState.AxisId, no direction flags).
-        private readonly Dictionary<AxisID, float> _lastAxisPositions = new Dictionary<AxisID, float>();
-        private readonly Dictionary<AxisID, float> _lastAxisForces = new Dictionary<AxisID, float>();
+        // Written on the serial reader thread, read by the data-update thread.
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<AxisID, float> _lastAxisPositions = new System.Collections.Concurrent.ConcurrentDictionary<AxisID, float>();
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<AxisID, float> _lastAxisForces = new System.Collections.Concurrent.ConcurrentDictionary<AxisID, float>();
 
         /// <summary>
-        /// Called from UI layer when an AxisState message is received.
+        /// Called on the serial reader thread when an AxisState message is received.
         /// Caches position (mm) + force (N) for use as graph inputs.
         /// </summary>
         internal void UpdateAxisState(AxisID axisId, float position, float force)
