@@ -107,23 +107,22 @@ static Servo::HomingDirection to_homing_direction(const AxisConfig *axis_cfg) {
     return Servo::HomingDirection::Negative;
 }
 
-#if PROTOCOL_OVER_USB_CDC
-    // Paired state: owning the CDC instance only works if the core has NOT already
-    // started USB from app_main. With both set there would be two CDC interfaces
-    // (the core's USBSerial plus ours) and the identity would be frozen again.
-    #if ARDUINO_USB_CDC_ON_BOOT
-        #error "PROTOCOL_OVER_USB_CDC requires ARDUINO_USB_CDC_ON_BOOT=0 (see platformio.ini)"
-    #endif
+// The protocol runs on our own USB CDC instance. That only works if the core has
+// NOT already started USB from app_main: with CDC-on-boot there would be two CDC
+// interfaces (the core's USBSerial plus ours) and the identity would be frozen.
+#if ARDUINO_USB_CDC_ON_BOOT
+    #error "The protocol needs ARDUINO_USB_CDC_ON_BOOT=0 (see platformio.ini)"
+#endif
 
-    #include <USB.h>
-    #include <USBCDC.h>
-    // usb_persist_restart() / RESTART_BOOTLOADER; not pulled in by USBCDC.h.
-    #include "esp32-hal-tinyusb.h"
-    #include "esp_mac.h"
+#include <USB.h>
+#include <USBCDC.h>
+// usb_persist_restart() / RESTART_BOOTLOADER; not pulled in by USBCDC.h.
+#include "esp32-hal-tinyusb.h"
+#include "esp_mac.h"
 
-    #ifndef TUSB_DESC_STRING
-        #define TUSB_DESC_STRING 0x03
-    #endif
+#ifndef TUSB_DESC_STRING
+    #define TUSB_DESC_STRING 0x03
+#endif
 
 // Replaces the core's weak tud_descriptor_string_cb (esp32-hal-tinyusb.c).
 //
@@ -222,7 +221,6 @@ static void on_cdc_line_coding(void *, esp_event_base_t, int32_t, void *event_da
         usb_persist_restart(RESTART_BOOTLOADER);
     }
 }
-#endif
 
 /**********************************************************************************************/
 /**********************************************************************************************/
@@ -426,9 +424,6 @@ void setup() {
     pixels.Show();
 #endif
 
-#if PCB_VERSION == 6
-    Serial.setTxTimeoutMs(0);
-#elif PROTOCOL_OVER_USB_CDC
     // UART0 -> CH343 is now the diagnostic/panic console only. 115200 is not a
     // free choice: the shipped sdkconfig fixes the IDF console at
     // CONFIG_ESP_CONSOLE_UART_NUM=0 / CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200,
@@ -464,12 +459,6 @@ void setup() {
     usb_cdc.enableReboot(false);
     usb_cdc.onEvent(ARDUINO_USB_CDC_LINE_CODING_EVENT, on_cdc_line_coding);
     usb_cdc.begin();
-#else
-    // UART0 -> CH343 carries the protocol; here the baud rate is real.
-    Serial.setRxBufferSize(1024);
-    Serial.setTimeout(5);
-    Serial.begin(3000000);
-#endif
 
     // OTA boot diagnostic: which slot booted, its rollback state, and why we last
     // reset. A freshly-OTA'd image that got rolled back shows up here as the OLD
@@ -497,26 +486,17 @@ void setup() {
             rr == ESP_RST_WDT      ? "WDT" :
             rr == ESP_RST_BROWNOUT ? "BROWNOUT" :
             rr == ESP_RST_DEEPSLEEP ? "DEEPSLEEP" : "OTHER";
-        // Serial is deliberately the right target on every board: with
-        // ARDUINO_USB_CDC_ON_BOOT=0 (this board, and -core2) it is UART0 -> CH343,
-        // the diagnostic/panic console; on the CDC-on-boot boards (PCB 6/7/8/12)
-        // it is their USB CDC console, which for a board with no UART bridge is
-        // the only place this line can be read at all.
+        // Serial is UART0 -> CH343, the diagnostic/panic console, so this line is
+        // readable even when the USB side never came up.
         Serial.printf("Boot: v%s part=%s ota_state=%s reset_reason=%s(%d)\n",
                           VERSION, running ? running->label : "?", state_str, rr_str, (int)rr);
     }
 
     CommManager::CANConfig can_config = {.baud_rate = 1000, .tx_pin = CAN_TX, .rx_pin = CAN_RX};
 
-    // Which stream carries the protocol. On the native-USB build that is the CDC
-    // interface; Serial stays on UART0 as the diagnostic console. SerialManager
-    // only needs a Stream*, so this is the whole difference between the two
-    // transports. Writes before USB.begin() simply return 0 (no host yet).
-#if PROTOCOL_OVER_USB_CDC
+    // The protocol runs on the USB CDC interface; Serial stays on UART0 (CH343)
+    // as the diagnostic console. Writes before USB.begin() simply return 0.
     Stream *protocol_stream = &usb_cdc;
-#else
-    Stream *protocol_stream = &Serial;
-#endif
 
 #ifdef HAS_GRIP_SPI
     static GripReader gripReader;

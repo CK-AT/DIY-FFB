@@ -168,7 +168,6 @@ Default: `a6-ffb-v10-ck-at` (ESP32-S3 with A6 servo, 8MB flash)
 
 Key environments:
 - `native` - For unit testing on host machine
-- `esp32s3usbotg` - Generic ESP32-S3 with USB
 - `a6-ffb-v10-ck-at` - Production A6-series pedal controller
 
 ## Protocol Overview

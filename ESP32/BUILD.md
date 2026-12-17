@@ -28,21 +28,22 @@ pio test -e native
 |-------------|--------|----------|
 | `a6-ffb-v10-ck-at` | ESP32-S3, A6 servo | **Default** - Production CK-AT hardware |
 | `native` | Host machine | Unit testing (no hardware) |
-| `esp32s3usbotg` | ESP32-S3 | Generic S3 with USB HID |
-| `esp32` | ESP32 | Legacy devkit |
-| `esp32-speedcrafter` | ESP-WROVER | Speedcrafter PCB |
+
+All hardware envs use arduino-esp32 3.3.12 (pioarduino platform). The legacy
+2.0.17 envs for PCB 3–12 were removed in 2026-12.
 
 ### Selecting an Environment
 
 ```bash
 # Build specific environment
-pio run -e esp32s3usbotg
+pio run -e a6-ffb-v10-ck-at
 
 # Upload specific environment
-pio run -e esp32s3usbotg -t upload
+pio run -e a6-ffb-v10-ck-at -t upload
 
-# Monitor serial output (firmware emits at 3,000,000 baud)
-pio device monitor -e a6-ffb-v10-ck-at -b 3000000
+# Diagnostic/panic console: UART0 via the CH343 at 115200 baud.
+# The protocol itself runs on the native USB CDC port (303B:8210+N / 8220+N).
+pio device monitor -e a6-ffb-v10-ck-at -b 115200
 ```
 
 ## Versioning System
@@ -206,5 +207,5 @@ For CI/CD, use:
 pio run -e a6-ffb-v10-ck-at && pio test -e native
 
 # Check compilation for all environments
-pio run -e a6-ffb-v10-ck-at -e esp32s3usbotg -e native
+pio run -e a6-ffb-v10-ck-at -e native
 ```

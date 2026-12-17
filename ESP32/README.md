@@ -24,9 +24,9 @@ Firmware for the force‑feedback axis used in the DIY-FFB project. It runs on s
 pio run -e a6-ffb-v10-ck-at
 pio run -e a6-ffb-v10-ck-at -t upload
 ```
-4) Open a serial monitor at 3,000,000 baud to watch logs (the firmware calls `Serial.begin(3000000)` on every board; boards with native USB-CDC, i.e. `PCB_VERSION==6`, enumerate as USB serial where the baud rate is ignored):
+4) Boot and crash logs come out of UART0 (the CH343 port) at 115200 baud. The protocol and the plugin use the native USB CDC port instead:
 ```sh
-pio device monitor -b 3000000
+pio device monitor -b 115200
 ```
 
 ## OTA Update Helper
