@@ -176,7 +176,103 @@ void CommManager::periodic_task_func(void) {
     update_joystick_state();
     update_ota_state();
     update_ota_self_test();
+    if (is_gateway()) _ota_ap.poll();
+    poll_console();
     pump_log(5);
+}
+
+// Plan 31 phase 1. Why a gateway refuses to start/extend an AP session.
+const char *CommManager::ota_ap_refusal(void) {
+    // The radio can't be a STA on the household channel and an AP on ours at
+    // the same time without constraining the channel; the two never overlap.
+    if (_ota_state != OTA_IDLE) return "gateway's own WiFi OTA is running";
+    // Decision: an unconfirmed image (installed by OTA, self-test pending) is
+    // not served. If it is broken it would be pushed to every axis before the
+    // gateway proved it, and its own rollback would then leave the gateway and
+    // the axes on different versions. USB-flashed images are never pending
+    // (no otadata entry), so this only delays an OTA'd gateway by <= 10-120 s.
+    if (OtaRollback::pending_verify()) return "gateway image not confirmed yet (self-test pending), retry in a few seconds";
+    return nullptr;
+}
+
+// StartOtaUpdate{target = OTA_TARGET_AXES_FROM_GATEWAY} from the host. A valid
+// target_axis_id queues that axis (sequential v1); AXIS_UNDEFINED ends the
+// session. wifi_info/info_json_url of the request are ignored: the gateway
+// makes its own credentials and URLs.
+void CommManager::handle_ota_ap_request(const StartOtaUpdate &request) {
+    AxisID axis = request.target_axis_id;
+    if (!MessageTools::check_axis_id(axis)) {
+        _ota_ap.stop("host request");
+        return;
+    }
+    const char *refusal = ota_ap_refusal();
+    if (!refusal) refusal = _ota_ap.request_axis(axis, request.allow_downgrades, request.force, get_gateway_id());
+    if (refusal) LogOutput::printf("OTA AP: request for axis %d refused: %s", int(axis), refusal);
+}
+
+// Phase-1 debug trigger on UART0 (CH343, 115200 8N1; the USB CDC port carries
+// only the framed protobuf protocol). See OtaAp::parse_console for the syntax.
+void CommManager::poll_console(void) {
+    for (uint8_t budget = 64; budget && Serial.available() > 0; budget--) {
+        int c = Serial.read();
+        if (c < 0) break;
+        if (c == '\r' || c == '\n') {
+            if (_console_len) {
+                _console_line[_console_len] = '\0';
+                handle_console_line(_console_line);
+                _console_len = 0;
+            }
+        } else if (_console_len < sizeof(_console_line) - 1) {
+            _console_line[_console_len++] = (char)c;
+        }
+    }
+}
+
+void CommManager::handle_console_line(const char *line) {
+    OtaAp::ConsoleRequest req = OtaAp::parse_console(line);
+    switch (req.cmd) {
+        case OtaAp::ConsoleCmd::None:
+            return;
+        case OtaAp::ConsoleCmd::Help:
+            Serial.printf("usage: ota-ap <axes|all> [force] [downgrade] | ota-ap stop | ota-ap status | ota-ap key   (axes: 1..8, e.g. 1,3)\n");
+            return;
+        default:
+            break;
+    }
+    if (!is_gateway()) {
+        Serial.printf("ota-ap: gateway only (this board is axis %d)\n", int(get_axis_id()));
+        return;
+    }
+    if (req.cmd == OtaAp::ConsoleCmd::Stop) {
+        _ota_ap.stop("console");
+        return;
+    }
+    if (req.cmd == OtaAp::ConsoleCmd::Status) {
+        _ota_ap.log_status();
+        return;
+    }
+    if (req.cmd == OtaAp::ConsoleCmd::Key) {
+        _ota_ap.print_key_to_uart();
+        return;
+    }
+    const char *refusal = ota_ap_refusal();
+    if (refusal) {
+        Serial.printf("ota-ap: refused: %s\n", refusal);
+        return;
+    }
+    uint8_t queued = 0;
+    for (uint8_t idx = 0; idx < MessageTools::MAX_AXES_COUNT; idx++) {
+        AxisID axis = MessageTools::axis_id_from_index(idx);
+        bool wanted = req.all ? is_online(axis) : (req.axis_mask & (1u << idx)) != 0;
+        if (!wanted) continue;
+        const char *r = _ota_ap.request_axis(axis, req.downgrade, req.force, get_gateway_id());
+        if (r) {
+            Serial.printf("ota-ap: axis %d refused: %s\n", int(axis), r);
+        } else {
+            queued++;
+        }
+    }
+    if (!queued) Serial.printf("ota-ap: nothing queued%s\n", req.all ? " (no axis online on CAN)" : "");
 }
 
 // Plan 31 phase 0: decide when an OTA-installed image (PENDING_VERIFY) is good
@@ -497,8 +593,10 @@ void CommManager::build_device_info_message(Message &msg) {
 
     copy_string(msg.payload.device_info.reset_reason, sizeof(msg.payload.device_info.reset_reason), reset_reason_name());
     msg.payload.device_info.uptime_s = (uint32_t)(esp_timer_get_time() / 1000000ULL);
-    // Bit 0 (DEVICE_CAPABILITY_SERVES_OTA_AP) stays clear until Plan 31 phase 1.
-    msg.payload.device_info.capabilities = DeviceCapability_DEVICE_CAPABILITY_OTA_SELF_TEST;
+    // SERVES_OTA_AP: the gateway role can run the Plan 31 AP session; axes
+    // run the same image but never serve.
+    msg.payload.device_info.capabilities = DeviceCapability_DEVICE_CAPABILITY_OTA_SELF_TEST |
+                                           (is_gateway() ? DeviceCapability_DEVICE_CAPABILITY_SERVES_OTA_AP : 0);
     msg.payload.device_info.rolled_back = OtaRollback::rolled_back();
 }
 
@@ -539,6 +637,12 @@ void CommManager::setup(Stream *serial, CANConfig &can_config, ConfigManager *co
     _can_config = can_config;
     _grip_reader = grip_reader;
     _log_queue_data = xQueueCreate(20, MAX_LOG_LINE_LENGTH);
+    OtaApSession::Hooks ota_ap_hooks;
+    ota_ap_hooks.relay = [this](AxisID axis_id, const Message &msg) { return send_message_to_axis(axis_id, msg); };
+    ota_ap_hooks.axis_online = [this](AxisID axis_id) { return is_gateway() && active_downlink_channel->is_online(axis_id); };
+    ota_ap_hooks.host_connected = []() { return (bool)DiyUsb::cdc(); };
+    ota_ap_hooks.arm_quiet_window = [this]() { _axis_ota_quiet_until = micros() + k_axis_ota_quiet_window_us; };
+    _ota_ap.setup(ota_ap_hooks);
     setup_serial(serial);
     xTaskCreatePinnedToCore(this->periodic_task, "CommManagerTask", 8000, this, 1, nullptr, 0);
 }
@@ -636,7 +740,9 @@ void CommManager::on_gateway_message(const Message &msg, const uint8_t *protobuf
             if (_config_manager->is_axis()) {
                 on_ffb_action(msg.payload.ffb_action);
             }
-            if (is_gateway() && (comm_channel == CommChannel::USB_SERIAL)) {
+            // No FFB to the axes while an OTA AP session runs (Plan 31 §6.1):
+            // they stop FFB and reboot one after another.
+            if (is_gateway() && (comm_channel == CommChannel::USB_SERIAL) && !_ota_ap.active()) {
                 // only the primary axis will process FFB actions, no need to send it to other axes
                 AxisID primary_axis_id = _config_manager->get_primary_axis_id(msg.payload.ffb_action.function_id);
                 if (MessageTools::check_axis_id(primary_axis_id)) {
@@ -679,6 +785,21 @@ void CommManager::on_gateway_message(const Message &msg, const uint8_t *protobuf
         }
         case Message_start_ota_update_tag: {
             OtaTarget target = msg.payload.start_ota_update.target;
+            if (target == OtaTarget_OTA_TARGET_AXES_FROM_GATEWAY) {
+                // Gateway-only (Plan 31 phase 1). Axes ignore it here, and so does
+                // 0.4.6-and-older firmware: there the unknown value leaves
+                // target_all/target_axes/target_gateway all false below.
+                if (is_gateway() && (comm_channel == CommChannel::USB_SERIAL)) {
+                    handle_ota_ap_request(msg.payload.start_ota_update);
+                }
+                break;
+            }
+            if (is_gateway() && _ota_ap.active()) {
+                // The household-WiFi path (gateway STA or relayed to the axes)
+                // waits until the AP session has ended.
+                LogOutput::printf("OTA: refused, the gateway's OTA AP session is running");
+                break;
+            }
             bool target_all = (target == OtaTarget_OTA_TARGET_UNSPECIFIED || target == OtaTarget_OTA_TARGET_ALL);
             bool target_axes = target_all || (target == OtaTarget_OTA_TARGET_AXES_ONLY);
             bool target_gateway = target_all || (target == OtaTarget_OTA_TARGET_GATEWAY_ONLY);
@@ -795,6 +916,11 @@ void CommManager::on_axis_message(AxisID axis_id, const Message &msg, const uint
         case Message_function_config_tag:
             _config_manager->update_lookup_tables(msg.payload.function_config);
             send_active_function_message(axis_id, msg.payload.function_config.base.function_id, CommChannel::USB_SERIAL);
+            break;
+        case Message_device_info_tag:
+            // An axis reports its version once after every boot: the OTA AP
+            // session's confirmation that the new image runs.
+            _ota_ap.on_axis_device_info(axis_id, msg.payload.device_info);
             break;
     }
     serial_manager.send_message_to_host(msg, protobuf_msg, len_protobuf_msg);

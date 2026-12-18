@@ -10,6 +10,7 @@
 #include "MasterDds.h"
 #include "SerialManager.h"
 #include "ESP32OTAPull.h"
+#include "OtaApSession.h"
 
 class CommManager {
     public:
@@ -134,6 +135,11 @@ class CommManager {
         }
         void update_ota_state();
         void update_ota_self_test();
+        // Plan 31 phase 1: gateway serves its own image to the axes over a SoftAP.
+        void handle_ota_ap_request(const StartOtaUpdate &request);
+        const char *ota_ap_refusal(void);
+        void poll_console(void);
+        void handle_console_line(const char *line);
         void switch_ota_state(CommManager::OtaState new_state) {
             _ota_state = new_state;
             _ti_ota_state = micros();
@@ -201,4 +207,9 @@ class CommManager {
         uint32_t _ti_last_self_test_ms = 0;
         bool _self_test_done = false;
         bool _self_test_stuck_logged = false;
+        // OTA access-point session (gateway only), see OtaApSession.h
+        OtaApSession _ota_ap;
+        // UART0 debug console line buffer (the "ota-ap" command)
+        char _console_line[64] = {};
+        uint8_t _console_len = 0;
 };

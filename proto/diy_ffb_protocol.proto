@@ -657,6 +657,12 @@ enum OtaTarget {
   OTA_TARGET_ALL = 1;
   OTA_TARGET_AXES_ONLY = 2;
   OTA_TARGET_GATEWAY_ONLY = 3;
+  // Plan 31: the gateway opens a SoftAP and serves its own running image to
+  // axis target_axis_id (queued, one axis at a time). wifi_info/info_json_url
+  // are ignored; the gateway relays its own AXES_ONLY request to the axis.
+  // target_axis_id = AXIS_UNDEFINED ends the session. Gateway-only: firmware
+  // before 0.4.7 maps this unknown value to "no target" and ignores it.
+  OTA_TARGET_AXES_FROM_GATEWAY = 4;
 }
 
 message StartOtaUpdate {
@@ -666,6 +672,10 @@ message StartOtaUpdate {
   OtaTarget target = 4;
   // Optional: target a specific axis (use with OTA_TARGET_AXES_ONLY or OTA_TARGET_ALL)
   AxisID target_axis_id = 5;
+  // OTA_TARGET_AXES_FROM_GATEWAY only: serve Version "" so the axis installs
+  // unconditionally. ESP32OTAPull never reinstalls an equal version, not even
+  // with allow_downgrades, so a same-version reinstall needs this.
+  bool force = 6;
 }
 
 message DeviceInfo {
@@ -695,7 +705,7 @@ message DeviceInfo {
 // Bit flags for DeviceInfo.capabilities (Plan 31 §7.1).
 enum DeviceCapability {
   DEVICE_CAPABILITY_NONE = 0;
-  DEVICE_CAPABILITY_SERVES_OTA_AP = 1;  // gateway serves its own image over a SoftAP (Plan 31 phase 1+)
+  DEVICE_CAPABILITY_SERVES_OTA_AP = 1;  // gateway serves its own image over a SoftAP (Plan 31 phase 1, 0.4.7+)
   DEVICE_CAPABILITY_OTA_SELF_TEST = 2;  // OTA images confirmed by a self-test, real rollback (Plan 31 phase 0)
 }
 

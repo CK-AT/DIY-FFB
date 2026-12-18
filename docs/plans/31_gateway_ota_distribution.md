@@ -229,6 +229,185 @@ axis that drops off CAN mid-update
 The gateway's own `_ota_state` is untouched, and a request naming the gateway's
 own index is rejected.
 
+### 3.6 As implemented (firmware 0.4.7, phase 1)
+
+Code:
+- `OtaImage.h`: image length from the headers (pure);
+- `OtaHttp.h`: request parsing, routing, `update_info.json`, response headers (pure);
+- `OtaApLogic.h`: channel pick, credentials, per-axis state machine, session
+  timeouts, UART0 command parser (pure, injected clock);
+- `OtaApServer.cpp`: image prepare + lwIP server tasks;
+- `OtaApSession.cpp`: SoftAP, queue, relay, logging; polled from
+  `CommManagerTask`;
+- `CommManager.cpp`: request handling, refusals, FFB gate, DeviceInfo hook,
+  UART0 console.
+
+Native test `test_ota_ap_native` (22 cases) covers the pure parts. It
+round-trips the JSON through ArduinoJson with the client's exact lookups, and
+runs the length computation on the real `OTA/firmware_a6-ffb-v10-ck-at.bin`.
+
+**Image.** `esp_image_verify(ESP_IMAGE_VERIFY_SILENT)` on the running partition
+gives `image_len` and proves the slot intact. Our own header walk
+(`OtaImage::compute_length`) must give the same length, or the session fails.
+- The range is `esp_partition_mmap`'ed once and stays mapped for the uptime.
+  Never unmapping means a worker still sending at session stop can't fault.
+- MD5 via the ROM MD5 (`MD5Builder`, the same code `Update` checks with), once
+  per uptime. Deviation: not mbedTLS.
+- All of it runs on the server's listener task (core 1), not on
+  `CommManagerTask`. That task pumps CAN/ISO-TP and USB on the gateway, and a
+  verify + hash of 1.3 MB must not stall it.
+- Length rule (esptool elf2image / IDF `process_checksum`): 24 B header, then
+  per segment 8 B + data, then pad so the checksum byte ends on a 16 B
+  boundary, then + 32 B SHA-256 if `hash_appended`. Checked on the host against
+  the `.bin` files:
+
+  | Build | `.bin` size | Header walk | MD5 of the bytes = `update_info.json` |
+  |---|---|---|---|
+  | 0.4.5 (HEAD's OTA files) | 1,261,552 | 1,261,552 | `d7c7b0c7…` ✓ |
+  | 0.4.6 | 1,264,512 | 1,264,512 | `445357fc…` ✓ |
+  | 0.4.7 (final phase-1 build) | 1,285,760 | 1,285,760 | `d8db0a91…` ✓ |
+
+  The 0.4.7 build is not reproducible byte for byte: it embeds the build time.
+
+**SoftAP.**
+- Session start: `WIFI_STA` async active scan, 120 ms per channel (~1.6 s).
+- Channel: the candidate among 1/6/11 with the fewest APs within ±4 channels;
+  ties and a failed/empty scan go to 6, then 1, then 11.
+- Then `WIFI_AP` only. SSID `DIY-FFB-OTA-<gw>-<4 hex>`, WPA2, 16 alphanumeric
+  chars from `esp_random()`.
+- Max stations = queued axes, min 4, cap 8; `WiFi.setTxPower(WIFI_POWER_8_5dBm)`.
+- The relayed URL uses `softAPIP()` read back, not a constant.
+- At stop: `softAPdisconnect(true)`, `WIFI_OFF`; the password is wiped.
+
+**HTTP server** (own, lwIP sockets, port 80):
+
+| Item | Value | Why |
+|---|---|---|
+| Listener task `OtaHttpL` | core 1, prio 2, `select()` with a 250 ms tick | notices a stop request; never blocks on a client |
+| Workers `OtaHttpW` | one task per connection, ≤ 4 at once, core 1, prio 2 | one slow client ties up only its own worker. A 5th connection is closed without an answer: answering could block the listener |
+| Request | whole header within 5 s, ≤ 1 KB | else 400 / closed |
+| Socket timeouts | `SO_RCVTIMEO`/`SO_SNDTIMEO` 1 s per call; loops re-check stop | — |
+| Send stall | 10 s without progress → abort | matches the axis' own 10 s abort |
+| Close | `shutdown(SHUT_WR)`, drain ≤ 2 s, `close()` | closing with unread data makes lwIP send a RST that can cost the client its last bytes |
+| Responses | always `HTTP/1.0`, `Content-Length`, `Connection: close`; body sent from the mapping in 1436 B slices | `ESP32OTAPull` (§3.4) |
+| Routes | `GET`/`HEAD` `/a/<k>/update_info.json`, `/a/<k>/firmware.bin`; others 404/405/400; axis not in the session 403 | `HEAD` added for `curl -I` |
+
+Per-axis counters (JSON hits, `.bin` requests, aborts, complete, bytes sent)
+are atomics written by the workers and read by the session. They feed the logs
+now and `OtaSessionStatus` in phase 2.
+
+**Session state machine.** Session: `Idle → Scanning → Starting (AP up, waiting
+for image + listener) → Up → Stopping → Idle`. Per axis (`OtaApLogic.h`):
+
+| Phase | Leaves when | Timeout → reason |
+|---|---|---|
+| `RequestSent` | first `update_info.json` | 30 s → `no_join` |
+| `Joined` | `firmware.bin` requested | 15 s → `declined` (new: equal version without `force`, older without downgrades, other board; the axis fetches the JSON and goes idle) |
+| `Downloading` | every byte sent | 15 s without progress → `stalled`; transfer ended early → `download_aborted` |
+| `DownloadDone` | DeviceInfo received after the last byte, from a board whose `uptime_s` ≤ time since the last byte + 2 s: version equal → `Confirmed`, else `rolled_back`/`old_version` | 60 s → `no_confirm` |
+
+The uptime rule ignores a DeviceInfo from before the reboot, for example one
+answering a relayed DeviceInfoRequest.
+
+Session end:
+- **Idle:** 60 s with no axis queued or running and no HTTP request.
+- **Hard cap:** 10 min.
+- **USB host:** the CDC port closes after it was open at some point in this
+  session.
+- **Host request:** a stop request from the host.
+- **Failed start:** not up within 10 s, `softAP()` failed, or the server or
+  image failed. Every queued axis then fails as `ap_start`.
+
+**Deviations and decisions:**
+- *The gateway sequences.* A request with an axis ID **queues** that axis (and
+  starts the session if idle). The gateway tells the next axis only after the
+  previous one is confirmed or failed. A duplicate request for a queued or
+  running axis is accepted as a no-op; one for an axis that has finished is
+  queued again (the coordinator's retry). The phase-2 plugin can send one axis
+  at a time (§7.2) or all of them at once. `target_axis_id = AXIS_UNDEFINED`
+  stops the session (§7.1, unchanged).
+- *Confirm timeout is gateway-side and per step* (60 s after the last byte),
+  not the plugin's 90 s from the request. The plugin's own timeout stays a
+  phase-2 item.
+- *Host-disconnect stop only once a host was seen.* A session started from the
+  UART0 console on a bench without SimHub isn't killed by the missing DTR.
+- *Refusals* (logged as `OTA AP: request for axis k refused: …`):
+  - the gateway's own household STA OTA is running;
+  - **the gateway's image is still `PENDING_VERIFY`.** An OTA'd gateway image
+    isn't served before its self-test passed: if it is broken, it would reach
+    every axis before the gateway's own rollback, leaving gateway and axes on
+    different versions. USB-flashed images are never pending (no otadata
+    entry), so the main path of this plan isn't delayed;
+  - the previous session is still stopping.
+
+  Conversely, while a session is active, the household path is refused too:
+  a `StartOtaUpdate` with ALL/AXES_ONLY/GATEWAY_ONLY.
+- *FFB:* the gateway doesn't forward `FFBAction` to the axes while a session
+  is active.
+- *Capability:* `DEVICE_CAPABILITY_SERVES_OTA_AP` is set by the gateway role
+  only. Axes run the same image but report only `OTA_SELF_TEST`.
+- *Not yet:* `OtaSessionStatus` (phase 2), and the fault-injection debug flags
+  (wrong MD5, board string; phase 3).
+
+**Proto:**
+- `OTA_TARGET_AXES_FROM_GATEWAY = 4`, `StartOtaUpdate.force = 6`;
+- `StartOtaUpdate_size` 262 → 264, `Message_size` 987 unchanged;
+- no `.options` change needed (bool);
+- 0.4.x axes and gateways map 4 to no target and ignore it (checked against
+  0.4.5's `CommManager.cpp`);
+- `SimHubPlugin/DiyFfbProtocol.cs` is generated by the plugin's pre-build step
+  (gitignored).
+
+**Debug trigger: UART0 console** (CH343, 115200 8N1, the boot/panic console).
+The USB CDC port carries only framed protobuf, and this needs no plugin change.
+Lines are echoed to UART0 and to the host log:
+```
+ota-ap 1                 queue axis 1 (also: "ota-ap 1,3", "ota-ap all" = every axis online on CAN)
+ota-ap 1 force           serve Version "" (same-version reinstall)
+ota-ap 1 downgrade       relay allow_downgrades = true
+ota-ap status            session state, SSID/channel, active axis counters
+ota-ap stop              end the session, AP down
+ota-ap key               bench only: print SSID + WPA2 key to UART0 (never to the host log)
+```
+The protobuf path (`StartOtaUpdate{AXES_FROM_GATEWAY, axis k, force,
+allow_downgrades}` over USB) runs the same code.
+
+**Logging** (UART0 + host): session start; scan result and channel; the AP
+line (SSID, channel, TX dBm read back, max stations, **never the key**; only
+the explicit `ota-ap key` prints it, to UART0 alone); "up
+after X s"; station count changes; per axis: queued, told to fetch `<url>`,
+joined after X s, download start, 25/50/75 %, done (B, s, KB/s), DeviceInfo
+(version, uptime, rolled back), CONFIRMED/FAILED (reason); HTTP 403s; early
+transfer ends; session stopped (reason, counts); session ended. The image line
+gives slot, length, MD5 and verify time.
+
+**Bench procedure for the phase-1 exit criterion** (1 gateway on 0.4.7 + 1
+axis on unchanged 0.4.5, both on CAN; UART0 of the gateway on a terminal at
+115200):
+1. USB-flash the gateway with 0.4.7 (Plan 29). Its boot line shows
+   `v0.4.7 … ota_state=UNDEFINED selftest=n/a`, and DeviceInfo shows
+   `capabilities = 3`.
+2. Note the MD5 in `OTA/update_info.json` and the size of
+   `OTA/firmware_a6-ffb-v10-ck-at.bin` of exactly that build.
+3. Type `ota-ap 1` (or the axis ID). Expect `serving app0, <size> B, MD5
+   <md5>`: **size and MD5 must equal step 2**. Then the AP line, `up after
+   ~2-3 s`, and `axis 1 told to fetch …`.
+4. Watch: joined → 25/50/75 % → `download done, N B in T s (R KB/s)` → axis
+   DeviceInfo `v0.4.7, up ~3 s` → `CONFIRMED`. **T is the measured download
+   time** (estimate §8: 17–20 s).
+5. Optional, within the 60 s idle window after `CONFIRMED` (axis k stays
+   served until the session ends): `ota-ap key` prints SSID and key on UART0;
+   join a PC to the AP, then `curl -0 -sv http://192.168.4.1/a/1/firmware.bin
+   -o fw.bin` shows `HTTP/1.0 200`, `Content-Length`, no `Transfer-Encoding`;
+   `md5sum fw.bin` = step 2. `/a/<k>/` of an axis not in the session gets 403.
+6. On the axis' UART0: the 0.4.5 OTA log (scan shows the gateway's SSID with
+   RSSI), then after the reboot `Boot: v0.4.7 … ota_state=PENDING_VERIFY
+   selftest=pending`, and ~10 s later `OTA self-test: … marked valid`.
+7. Once the axis' self-test has passed (a pending axis refuses OTA), repeat
+   with `ota-ap 1` (equal version → `FAILED (declined)` after 15 s),
+   then `ota-ap 1 force` (reinstalls). The gateway's USB and CAN stay up
+   throughout; check `reset_reason` on its DeviceInfo afterwards.
+
 ## 4. Axis side: unchanged 0.4.x, what it does (verified)
 
 1. The message arrives over ISO-TP → `on_gateway_message`
@@ -537,7 +716,7 @@ logs the scan and RSSI ([CommManager.cpp:260, 291](../../ESP32/src/CommManager.c
 | Phase | Scope | Exit criterion |
 |---|---|---|
 | **0** | Self-test + valid-marking + `rolled_back` (§5, §5.1) — **done in 0.4.6, compile + native tests only; hardware test deferred** | A panicking test build installed by OTA rolls back; a good build is `VALID` after ~10 s; USB-flashed builds unaffected |
-| **1** | Gateway: image verify/MD5/mmap, SoftAP (channel pick, TX power, random creds), own HTTP server, `AXES_FROM_GATEWAY` handling + relay, session timeouts. Debug serial command to trigger | One unchanged 0.4.5 axis updates from the gateway on the bench; MD5/length check; download time measured |
+| **1** | Gateway: image verify/MD5/mmap, SoftAP (channel pick, TX power, random creds), own HTTP server, `AXES_FROM_GATEWAY` handling + relay, session timeouts. Debug serial command to trigger (§3.6) — **done in 0.4.7, compile + native tests only; hardware test deferred** | One unchanged 0.4.5 axis updates from the gateway on the bench; MD5/length check; download time measured |
 | **2** | Proto (§7.1) + plugin: coordinator mode, `OtaSessionStatus` progress, source choice, USB Flash dialog checkbox, confirmation dialog | From SimHub: USB-flash the gateway → all axes updated one by one → every DeviceInfo equals the gateway's; an old gateway is reported within 3 s |
 | **3** | Rig validation + fault injection table | All rows pass; RSSI at the rig logged; no gateway brown-out (reset_reason) across 10 full runs |
 | **4** (opt.) | Parallel serving (≤ max connections), concurrent requests | 4 axes in ≤ 60 s without gateway resets |
