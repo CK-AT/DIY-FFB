@@ -23,16 +23,42 @@ constexpr uint32_t k_ota_wifi_timeout_us = 20000000;
 
 // WiFi diagnostics for OTA. The disconnect event fires on the Arduino event task;
 // it only records the reason here, the OTA state machine logs it from its own task.
+// The event task writes the reason/BSSID/RSSI fields, then bumps the count; the
+// OTA task reads them when it sees a new count. A torn read between two events
+// only mislabels one diagnostic line, so no lock.
 volatile uint8_t s_wifi_last_reason = 0;
+volatile int8_t s_wifi_last_rssi = 0;
+volatile uint8_t s_wifi_last_bssid[6] = {};
 volatile uint32_t s_wifi_fail_count = 0;
 uint32_t s_wifi_fail_logged = 0;
 uint8_t s_wifi_reason_logged = 0;
+uint8_t s_wifi_bssid_logged[6] = {};
 bool s_wifi_event_registered = false;
 
 void on_wifi_sta_disconnected(arduino_event_id_t, arduino_event_info_t info) {
     s_wifi_last_reason = info.wifi_sta_disconnected.reason;
+    s_wifi_last_rssi = info.wifi_sta_disconnected.rssi;
+    for (int i = 0; i < 6; i++) s_wifi_last_bssid[i] = info.wifi_sta_disconnected.bssid[i];
     s_wifi_fail_count = s_wifi_fail_count + 1;
 }
+
+const char *wifi_auth_name(wifi_auth_mode_t mode) {
+    switch (mode) {
+        case WIFI_AUTH_OPEN: return "open";
+        case WIFI_AUTH_WEP: return "WEP";
+        case WIFI_AUTH_WPA_PSK: return "WPA";
+        case WIFI_AUTH_WPA2_PSK: return "WPA2";
+        case WIFI_AUTH_WPA_WPA2_PSK: return "WPA/WPA2";
+        case WIFI_AUTH_WPA2_ENTERPRISE: return "WPA2-Enterprise";
+        case WIFI_AUTH_WPA3_PSK: return "WPA3";
+        case WIFI_AUTH_WPA2_WPA3_PSK: return "WPA2/WPA3";
+        case WIFI_AUTH_OWE: return "OWE";
+        default: return "other";
+    }
+}
+
+// Max matching APs listed per scan (each is one log line).
+constexpr int k_wifi_scan_max_listed = 8;
 
 const char *wifi_reason_name(uint8_t reason) {
     switch (reason) {
@@ -47,6 +73,7 @@ const char *wifi_reason_name(uint8_t reason) {
         case WIFI_REASON_ASSOC_FAIL: return "association failed";
         case WIFI_REASON_BEACON_TIMEOUT: return "beacon timeout (signal lost)";
         case WIFI_REASON_CONNECTION_FAIL: return "connection failed";
+        case WIFI_REASON_STA_LEAVING: return "AP sent the station away (steering / min-RSSI / roaming?)";
         default: return "other";
     }
 }
@@ -207,25 +234,57 @@ void CommManager::update_ota_state() {
                 s_wifi_fail_count = 0;
                 s_wifi_fail_logged = 0;
                 s_wifi_reason_logged = 0;
-                // Scan all channels and join the strongest AP for the SSID. The core's
-                // default FAST_SCAN takes the FIRST AP found (lowest channel), however
-                // weak -- with several access points / mesh nodes that can be a distant
-                // one the gateway never manages to associate with.
-                WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
-                WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
-                WiFi.begin(_wifi_info.ssid, _wifi_info.password);
-                switch_ota_state(OTA_WAIT_FOR_WIFI);
+                memset(s_wifi_bssid_logged, 0, sizeof(s_wifi_bssid_logged));
+                // Diagnostic scan first: list every AP broadcasting the SSID (channel,
+                // signal, security), so a failing join can be traced to a specific AP.
+                // Async, so the comm loop keeps running during the ~2-4 s scan.
+                WiFi.mode(WIFI_STA);
+                if (WiFi.scanNetworks(true) == WIFI_SCAN_FAILED) {
+                    LogOutput::printf("OTA: WiFi scan could not start, connecting anyway");
+                    connect_ota_wifi();
+                } else {
+                    switch_ota_state(OTA_SCAN_WIFI);
+                }
             }
             break;
+        case OTA_SCAN_WIFI: {
+            int16_t n = WiFi.scanComplete();
+            if (n == WIFI_SCAN_RUNNING && (micros() - _ti_ota_state) < 10000000) break;
+            if (n < 0) {
+                LogOutput::printf("OTA: WiFi scan failed or timed out, connecting anyway");
+            } else {
+                int matches = 0;
+                for (int16_t i = 0; i < n; i++) {
+                    if (WiFi.SSID(i) != _wifi_info.ssid) continue;
+                    if (++matches <= k_wifi_scan_max_listed) {
+                        LogOutput::printf("OTA: AP %s  ch %d  %d dBm  %s", WiFi.BSSIDstr(i).c_str(), (int)WiFi.channel(i),
+                                          (int)WiFi.RSSI(i), wifi_auth_name(WiFi.encryptionType(i)));
+                    }
+                }
+                if (matches == 0) {
+                    LogOutput::printf("OTA: SSID '%s' not seen in scan (%d networks found; 2.4 GHz only)", _wifi_info.ssid, (int)n);
+                } else {
+                    LogOutput::printf("OTA: %d AP(s) broadcast '%s', %d networks in total", matches, _wifi_info.ssid, (int)n);
+                }
+            }
+            WiFi.scanDelete();
+            connect_ota_wifi();
+            break;
+        }
         case OTA_WAIT_FOR_WIFI:
             // Log each failed attempt whose reason differs from the last one logged
             // (the core retries on its own; identical retries would only spam).
             if (s_wifi_fail_count != s_wifi_fail_logged) {
-                uint8_t reason = s_wifi_last_reason;
                 s_wifi_fail_logged = s_wifi_fail_count;
-                if (reason != s_wifi_reason_logged) {
+                uint8_t reason = s_wifi_last_reason;
+                uint8_t bssid[6];
+                for (int i = 0; i < 6; i++) bssid[i] = s_wifi_last_bssid[i];
+                if (reason != s_wifi_reason_logged || memcmp(bssid, s_wifi_bssid_logged, sizeof(bssid)) != 0) {
                     s_wifi_reason_logged = reason;
-                    LogOutput::printf("OTA: WiFi attempt failed: %s (reason %u)", wifi_reason_name(reason), (unsigned)reason);
+                    memcpy(s_wifi_bssid_logged, bssid, sizeof(bssid));
+                    LogOutput::printf("OTA: WiFi failed: %s (reason %u), AP %02X:%02X:%02X:%02X:%02X:%02X %d dBm",
+                                      wifi_reason_name(reason), (unsigned)reason, bssid[0], bssid[1], bssid[2], bssid[3],
+                                      bssid[4], bssid[5], (int)s_wifi_last_rssi);
                 }
             }
             if (WiFi.isConnected()) {
@@ -360,6 +419,18 @@ void CommManager::build_device_info_message(Message &msg) {
 
     copy_string(msg.payload.device_info.reset_reason, sizeof(msg.payload.device_info.reset_reason), reset_reason_name());
     msg.payload.device_info.uptime_s = (uint32_t)(esp_timer_get_time() / 1000000ULL);
+}
+
+// Starts the actual join after the diagnostic scan.
+void CommManager::connect_ota_wifi() {
+    // Scan all channels and join the strongest AP for the SSID. The core's
+    // default FAST_SCAN takes the FIRST AP found (lowest channel), however
+    // weak -- with several access points / mesh nodes that can be a distant
+    // one the gateway never manages to associate with.
+    WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+    WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+    WiFi.begin(_wifi_info.ssid, _wifi_info.password);
+    switch_ota_state(OTA_WAIT_FOR_WIFI);
 }
 
 const char *CommManager::reset_reason_name(void) {

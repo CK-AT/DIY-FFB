@@ -89,6 +89,7 @@ class CommManager {
         enum OtaState {
             OTA_IDLE,
             OTA_PREPARE_WIFI,
+            OTA_SCAN_WIFI,     // diagnostic scan for the SSID before connecting
             OTA_WAIT_FOR_WIFI,
             OTA_CHECK,
             OTA_UPDATE,
@@ -96,6 +97,7 @@ class CommManager {
         };
         bool setup_can(CANConfig &can_config);
         bool setup_serial(Stream *serial);
+        void connect_ota_wifi();
         void on_gateway_packet_received(const uint8_t *buffer, size_t size, CommChannel comm_channel);
         void on_gateway_message(const Message &msg, const uint8_t *protobuf_msg, uint16_t len_protobuf_msg, CommChannel comm_channel);
         void on_axis_packet_received(AxisID axis_id, const uint8_t *data, size_t len, CommChannel comm_channel);

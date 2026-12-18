@@ -2,9 +2,9 @@
   "Configurations": [
     {
       "Board": "CK-AT_A6_V1.0",
-      "MD5": "984919ecc8e3075b0f38a25dfb2fbd1f",
-      "URL": "https://raw.githubusercontent.com/CK-AT/DIY-FFB/refs/heads/ck_telemffb_bridge/OTA/firmware_a6-ffb-v10-ck-at.bin",
-      "Version": "0.4.1"
+      "MD5": "d7c7b0c7bf5e96fd5984b1c0788188b5",
+      "URL": "https://raw.githubusercontent.com/CK-AT/DIY-FFB/refs/heads/ck_grip/OTA/firmware_a6-ffb-v10-ck-at.bin",
+      "Version": "0.4.5"
     }
   ]
 }
