@@ -355,16 +355,7 @@ void setup() {
             ota_state == ESP_OTA_IMG_INVALID        ? "INVALID" :
             ota_state == ESP_OTA_IMG_ABORTED        ? "ABORTED" : "UNDEFINED";
         esp_reset_reason_t rr = esp_reset_reason();
-        const char *rr_str =
-            rr == ESP_RST_POWERON  ? "POWERON" :
-            rr == ESP_RST_EXT      ? "EXT" :
-            rr == ESP_RST_SW       ? "SW" :
-            rr == ESP_RST_PANIC    ? "PANIC" :
-            rr == ESP_RST_INT_WDT  ? "INT_WDT" :
-            rr == ESP_RST_TASK_WDT ? "TASK_WDT" :
-            rr == ESP_RST_WDT      ? "WDT" :
-            rr == ESP_RST_BROWNOUT ? "BROWNOUT" :
-            rr == ESP_RST_DEEPSLEEP ? "DEEPSLEEP" : "OTHER";
+        const char *rr_str = CommManager::reset_reason_name();
         // Serial is UART0 -> CH343, the diagnostic/panic console, so this line is
         // readable even when the USB side never came up.
         Serial.printf("Boot: v%s part=%s ota_state=%s reset_reason=%s(%d)\n",

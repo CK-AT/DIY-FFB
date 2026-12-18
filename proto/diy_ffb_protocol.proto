@@ -678,6 +678,12 @@ message DeviceInfo {
   string git_hash = 5;
   string board = 6;
   string device_uid = 7;
+  // Why the device last booted (esp_reset_reason: POWERON, PANIC, BROWNOUT,
+  // TASK_WDT, ...) and how long it has been running. Together they tell a real
+  // reboot from a USB-only reconnect, which UART0 can't when the whole board's
+  // USB drops (the boot banner is printed while the console port is gone).
+  string reset_reason = 8;
+  uint32 uptime_s = 9;
 }
 
 message DeviceInfoRequest {

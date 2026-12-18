@@ -1918,6 +1918,7 @@ namespace DiyFfb
 
         private void UpdateOtaDeviceInfo(DeviceInfo info)
         {
+            LogDeviceInfo(info);
             if (!string.IsNullOrWhiteSpace(info.Board))
             {
                 bool fromGateway = info.GatewayId != GatewayID.GatewayUndefined;
@@ -2274,6 +2275,31 @@ namespace DiyFfb
             }
             Interlocked.Exchange(ref droppedUiLogCount, 0);
             UiLogEntries.Clear();
+        }
+
+        // Firmware >= 0.4.3 reports reset reason + uptime in DeviceInfo, and the
+        // gateway re-sends it whenever the host reopens its USB port. A short uptime
+        // means the device really rebooted (reason says why); a long one means only
+        // the USB link dropped (cable/hub/EMI) -- which UART0 can't show when the
+        // whole board's USB, CH343 included, goes away.
+        private const uint DeviceInfoRebootUptimeS = 30;
+
+        private void LogDeviceInfo(DeviceInfo info)
+        {
+            if (string.IsNullOrEmpty(info.ResetReason)) return;  // older firmware
+            bool fromGateway = info.SourceCase == DeviceInfo.SourceOneofCase.GatewayId;
+            string who = fromGateway ? $"Gateway {(int)info.GatewayId}" : $"Axis {(int)info.AxisId}";
+            var up = TimeSpan.FromSeconds(info.UptimeS);
+            string upText = up.TotalHours >= 1 ? $"{(int)up.TotalHours} h {up.Minutes} min"
+                          : up.TotalMinutes >= 1 ? $"{up.Minutes} min {up.Seconds} s" : $"{up.Seconds} s";
+            bool rebooted = info.UptimeS < DeviceInfoRebootUptimeS;
+            bool abnormal = info.ResetReason != "POWERON" && info.ResetReason != "SW" && info.ResetReason != "USB" && info.ResetReason != "EXT";
+            string text = rebooted
+                ? $"{who} rebooted ({info.ResetReason}), v{info.FwVersion}, up {upText}"
+                : $"{who} connected, up {upText} (last reset: {info.ResetReason}), v{info.FwVersion}";
+            UiLogLevel level = rebooted && abnormal ? UiLogLevel.Error : (rebooted ? UiLogLevel.Warning : UiLogLevel.Info);
+            AppendUiLog(text, level, fromGateway ? UiLogSourceKind.Gateway : UiLogSourceKind.Axis,
+                        fromGateway ? (int)info.GatewayId : (int)info.AxisId);
         }
 
         private void SetDebugOutput(string message, UiLogLevel level = UiLogLevel.Info)

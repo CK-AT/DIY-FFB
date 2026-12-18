@@ -102,6 +102,14 @@ void CommManager::periodic_task_func(void) {
                     _master_dds.get_fundamental(1), _master_dds.get_phase(1));
             }
         }
+        // Gateway: re-send DeviceInfo whenever a host (re)opens the USB port, not
+        // just once after boot. A USB-only reconnect (hub/cable/EMI) then reports
+        // a long uptime, a real reboot a short one plus its reset reason.
+        if (is_gateway()) {
+            bool host = (bool)DiyUsb::cdc();
+            if (host && !_host_connected) _device_info_sent = false;
+            _host_connected = host;
+        }
         if (!_device_info_sent) {
             _device_info_sent = send_device_info(is_gateway() ? CommChannel::USB_SERIAL : CommChannel::ISOTP);
         }
@@ -293,6 +301,25 @@ void CommManager::build_device_info_message(Message &msg) {
     char uid[13] = {};
     snprintf(uid, sizeof(uid), "%04x%08x", uint16_t(mac >> 32), uint32_t(mac));
     copy_string(msg.payload.device_info.device_uid, sizeof(msg.payload.device_info.device_uid), uid);
+
+    copy_string(msg.payload.device_info.reset_reason, sizeof(msg.payload.device_info.reset_reason), reset_reason_name());
+    msg.payload.device_info.uptime_s = (uint32_t)(esp_timer_get_time() / 1000000ULL);
+}
+
+const char *CommManager::reset_reason_name(void) {
+    switch (esp_reset_reason()) {
+        case ESP_RST_POWERON: return "POWERON";
+        case ESP_RST_EXT: return "EXT";
+        case ESP_RST_SW: return "SW";
+        case ESP_RST_PANIC: return "PANIC";
+        case ESP_RST_INT_WDT: return "INT_WDT";
+        case ESP_RST_TASK_WDT: return "TASK_WDT";
+        case ESP_RST_WDT: return "WDT";
+        case ESP_RST_BROWNOUT: return "BROWNOUT";
+        case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+        case ESP_RST_USB: return "USB";
+        default: return "OTHER";
+    }
 }
 
 void CommManager::setup(Stream *serial, CANConfig &can_config, ConfigManager *config_manager, OnFFBAction on_ffb_action,

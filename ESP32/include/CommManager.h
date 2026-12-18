@@ -48,6 +48,9 @@ class CommManager {
         bool is_online(AxisID axis_id);
         bool send_message_to_axis(AxisID axis_id, const Message &message);
         bool calc_controller_output_value(FunctionBase &function_base, float &controller_output);
+        // esp_reset_reason() as a short name ("POWERON", "PANIC", ...). Shared by the
+        // UART0 boot line (Main.cpp) and DeviceInfo.
+        static const char *reset_reason_name(void);
         bool is_gateway(void) {
             return active_downlink_channel != nullptr;
         }
@@ -174,5 +177,6 @@ class CommManager {
         String _ota_url;
         WifiInfo _wifi_info;
         bool _device_info_sent = false;
+        bool _host_connected = false;  // gateway: USB CDC DTR seen last loop
         uint32_t _axis_ota_quiet_until = 0;
 };

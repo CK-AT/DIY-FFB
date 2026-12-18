@@ -92,6 +92,7 @@ DeviceInfo.build_timestamp                  max_length:40
 DeviceInfo.git_hash                         max_length:16
 DeviceInfo.board                            max_length:32
 DeviceInfo.device_uid                       max_length:16
+DeviceInfo.reset_reason                     max_length:16
 
 ConfigItem                                  skip_message:true
 
