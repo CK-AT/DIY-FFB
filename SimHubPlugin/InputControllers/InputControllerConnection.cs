@@ -53,6 +53,13 @@ namespace DiyFfb.InputControllers
         private const int RestartCloseDelayMs = 1000;
         private const int RestartTimeoutS = 30;
         private const int MaxLogLines = 300;
+        // Safety net for a port that opens but never answers (seen on hardware:
+        // firmware <= 0.2.4 only talks while DTR AND RTS are up, see Open()).
+        // After InfoWaitMs without InputControllerInfo, ask once more; after another
+        // InfoWaitMs, close and reopen -- the DTR drop/raise is a fresh "port
+        // opened" edge for the firmware. Reopens back off up to NoAnswerMaxBackoffS.
+        private const int InfoWaitMs = 3000;
+        private const int NoAnswerMaxBackoffS = 30;
 
         private readonly object sync = new object();
         private readonly Action<InputControllerConnection, InputControllerConfig> configReceived;
@@ -67,6 +74,10 @@ namespace DiyFfb.InputControllers
         private long closeAtTicks;
         private long restartSinceTicks;
         private bool writeFailed;
+        private long openedAtTicks;
+        private bool infoRetrySent;
+        private int noAnswerReopens;
+        private long reopenNotBeforeTicks;
 
         private InputControllerState pendingState;
         private int version;
@@ -178,6 +189,9 @@ namespace DiyFfb.InputControllers
             ProtobufSerial<InputControllerMessage> p;
             lock (sync)
             {
+                // Backing off after "no answer" reopens: try again on a later scan.
+                // Keeps the status Close() set ("No answer ... reopening").
+                if (DateTime.UtcNow.Ticks < reopenNotBeforeTicks) return false;
                 CloseLocked();
                 UpdateUsb(usb);
                 if (Serial == null && usb.UsbSerial != null) Serial = usb.UsbSerial;
@@ -190,6 +204,19 @@ namespace DiyFfb.InputControllers
                 {
                     // AsyncSerial raises DTR before the open: the firmware only sends
                     // (and announces itself with info) while DTR is up.
+                    //
+                    // RTS too, for InputController ports ONLY. Firmware <= 0.2.4 gated
+                    // sending on USBCDC's operator bool, which the core sets only when
+                    // DTR AND RTS are high; with RTS low (.NET's default) the grip stayed
+                    // silent -- "connecting" until a replug. 0.2.5+ checks DTR alone
+                    // (DiyUsb::host_connected), so this only rescues older devices.
+                    // Safe here: InputController firmware calls enableReboot(false)
+                    // (DiyUsb::begin_cdc) since its first release, so the core's DTR/RTS
+                    // bootloader sequence that AsyncSerial guards against is off.
+                    // NOT done for FFB board ports: AsyncSerial is also used against
+                    // older FFB builds and the CH343 UART bridge, where RTS drives the
+                    // EN/IO0 auto-reset circuit -- raising it there could reset the board.
+                    p.RtsEnable = true;
                     ok = p.Open();
                 }
                 catch (Exception ex)
@@ -217,6 +244,8 @@ namespace DiyFfb.InputControllers
                 writeFailed = false;
                 closeAtTicks = 0;
                 lastTrafficTicks = DateTime.UtcNow.Ticks;
+                openedAtTicks = lastTrafficTicks;
+                infoRetrySent = false;
                 LinkState = InputControllerLinkState.Connecting;
                 StatusText = $"Connecting on {usb.Com}";
             }
@@ -286,9 +315,29 @@ namespace DiyFfb.InputControllers
 
             long now = DateTime.UtcNow.Ticks;
             bool sendKeepAlive = false, sendStop = false, sendPing = false;
+            bool askAgain = false, noAnswer = false;
+            string com;
             lock (sync)
             {
                 if (port == null) return;
+                com = Com;
+                if (LinkState == InputControllerLinkState.Connecting)
+                {
+                    long waited = now - openedAtTicks;
+                    if (!infoRetrySent && waited >= TimeSpan.TicksPerMillisecond * InfoWaitMs)
+                    {
+                        infoRetrySent = true;
+                        askAgain = true;
+                    }
+                    else if (infoRetrySent && waited >= TimeSpan.TicksPerMillisecond * 2 * InfoWaitMs)
+                    {
+                        noAnswer = true;
+                        // 2, 4, 8, 16, 30, 30 ... s between reopens.
+                        int backoffS = Math.Min(NoAnswerMaxBackoffS, 2 << Math.Min(noAnswerReopens, 4));
+                        noAnswerReopens++;
+                        reopenNotBeforeTicks = now + TimeSpan.TicksPerSecond * backoffS;
+                    }
+                }
                 if (streaming)
                 {
                     if (now >= Interlocked.Read(ref streamLeaseUntilTicks))
@@ -307,6 +356,17 @@ namespace DiyFfb.InputControllers
                     lastTrafficTicks = now;
                     sendPing = true;
                 }
+            }
+            if (noAnswer)
+            {
+                AddLog($"No answer from controller, reopening {com}");
+                Close(InputControllerLinkState.Offline, $"No answer from controller; reopening {com}");
+                return;
+            }
+            if (askAgain)
+            {
+                AddLog("No info from controller yet, asking again");
+                SendCommand(InputControllerCommandType.InputControllerCommandGetInfo);
             }
             if (sendStop) SendCommand(InputControllerCommandType.InputControllerCommandStopStream);
             if (sendKeepAlive) SendCommand(InputControllerCommandType.InputControllerCommandStartStream);
@@ -496,6 +556,8 @@ namespace DiyFfb.InputControllers
             lock (sync)
             {
                 Info = info;
+                noAnswerReopens = 0;
+                reopenNotBeforeTicks = 0;
                 if (!string.IsNullOrEmpty(info.Serial))
                 {
                     string serial = info.Serial.ToLowerInvariant();

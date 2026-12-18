@@ -164,8 +164,10 @@ void CommManager::periodic_task_func(void) {
         // Gateway: re-send DeviceInfo whenever a host (re)opens the USB port, not
         // just once after boot. A USB-only reconnect (hub/cable/EMI) then reports
         // a long uptime, a real reboot a short one plus its reset reason.
+        // DTR only (DiyUsb::host_connected): the plugin never raises RTS, so the
+        // core's `(bool)cdc()` (DTR && RTS) missed every plugin open.
         if (is_gateway()) {
-            bool host = (bool)DiyUsb::cdc();
+            bool host = DiyUsb::host_connected();
             if (host && !_host_connected) _device_info_sent = false;
             _host_connected = host;
         }
@@ -340,7 +342,8 @@ void CommManager::update_ota_self_test() {
         in.can_online = can_manager.is_bus_online();
         in.gateway_seen = can_manager.is_gateway_online();
     } else if (in.role == OtaSelfTest::Role::Gateway) {
-        in.usb_host = (bool)DiyUsb::cdc();
+        // DTR only: `(bool)cdc()` also needs RTS, which the plugin never raises.
+        in.usb_host = DiyUsb::host_connected();
         // "CAN up" on the gateway means an axis answered: the bus state alone
         // reads ONLINE without any peer (see CANManager::is_bus_online).
         for (uint8_t axis_idx = 0; axis_idx < MessageTools::MAX_AXES_COUNT; axis_idx++) {
@@ -696,7 +699,9 @@ void CommManager::setup(Stream *serial, CANConfig &can_config, ConfigManager *co
     OtaApSession::Hooks ota_ap_hooks;
     ota_ap_hooks.relay = [this](AxisID axis_id, const Message &msg) { return send_message_to_axis(axis_id, msg); };
     ota_ap_hooks.axis_online = [this](AxisID axis_id) { return is_gateway() && active_downlink_channel->is_online(axis_id); };
-    ota_ap_hooks.host_connected = []() { return (bool)DiyUsb::cdc(); };
+    // DTR only (see DiyUsb.h): with `(bool)cdc()` a plugin-driven session never
+    // saw a host, so "usb_host_gone" could never fire.
+    ota_ap_hooks.host_connected = []() { return DiyUsb::host_connected(); };
     ota_ap_hooks.arm_quiet_window = [this]() { _axis_ota_quiet_until = micros() + k_axis_ota_quiet_window_us; };
     // A member Message, not one on the stack: the hook runs inside poll(),
     // whose callers may already hold a Message (~1 KB) of their own.

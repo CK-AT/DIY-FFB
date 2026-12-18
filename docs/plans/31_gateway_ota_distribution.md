@@ -333,6 +333,10 @@ Session end:
   phase-2 item.
 - *Host-disconnect stop only once a host was seen.* A session started from the
   UART0 console on a bench without SimHub isn't killed by the missing DTR.
+  Host = DTR only (`DiyUsb::host_connected`, firmware 0.4.10). Before that the
+  hook used `(bool)DiyUsb::cdc()`, which also needs RTS; the plugin never raises
+  RTS, so a plugin-driven session never "saw" a host and `usb_host_gone` could
+  not fire.
 - *Refusals* (logged as `OTA AP: request for axis k refused: …`):
   - the gateway's own household STA OTA is running;
   - **the gateway's image is still `PENDING_VERIFY`.** An OTA'd gateway image
@@ -525,7 +529,10 @@ and never take part.
     < 1 s old, CAN controller `ONLINE` (not `BUS_OFF`) and the gateway's pings
     seen (`CANManager::is_gateway_online`, 200 ms timeout);
   - gateway: USB host has the CDC port open (DTR) **or** at least one axis is
-    online on CAN.
+    online on CAN. DTR only, via `DiyUsb::host_connected()` since 0.4.10; up to
+    0.4.9 the check was `(bool)DiyUsb::cdc()` (DTR **and** RTS), which never held
+    with the plugin, so a gateway with no axis fell through to the bench
+    fallback.
 - *Bench fallback:* the same minus the bus/host condition, at uptime ≥ 120 s.
 - *Never:* without `setup()` done, a known role or (axis) a live physics loop
   the image stays unconfirmed; at 120 s this is logged once ("rolls back at the

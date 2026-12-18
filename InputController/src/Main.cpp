@@ -76,6 +76,10 @@ char safe_detail[128] = {};
 uint32_t boot_count = 0;
 bool boot_guard_cleared = false;
 
+// Info-on-open bookkeeping (see loop()). Set by on_frame once anything valid
+// arrives from the host after the current DTR edge.
+bool host_frame_seen = false;
+
 bool streaming = false;
 uint32_t stream_interval_ms = kStreamDefaultMs;
 uint32_t stream_keepalive_ms = 0;
@@ -89,7 +93,9 @@ uint32_t restart_at_ms = 0;
 // ---- Sending -----------------------------------------------------------------------
 
 bool send(const InputControllerMessage &msg) {
-    if (!DiyUsb::cdc()) return false;  // nobody listening
+    // DTR only -- NOT `(bool)DiyUsb::cdc()`, which also needs RTS, and the
+    // plugin never raises RTS on its own (see DiyUsb.h).
+    if (!DiyUsb::host_connected()) return false;  // nobody listening
     size_t len = codec::encode_frame(msg, tx_frame, sizeof(tx_frame));
     if (len == 0) return false;
     return frame_link.send(tx_frame, len, pdMS_TO_TICKS(5));
@@ -369,6 +375,7 @@ void handle_command(const InputControllerCommand &cmd) {
 // monitor, stray typing) fail COBS/CRC/decode and are dropped silently.
 void on_frame(void *, const uint8_t *frame, size_t len) {
     if (!codec::decode_frame(frame, len, rx_msg)) return;
+    host_frame_seen = true;  // the host is reading: stop re-sending Info
     switch (rx_msg.which_payload) {
         case InputControllerMessage_get_config_tag:
             send_config();
@@ -513,9 +520,30 @@ void loop() {
     frame_link.poll();
 
     // Info on every port open, so the plugin learns safe mode etc. at once.
+    // Host detection is DTR only (DiyUsb::host_connected): the plugin raises
+    // DTR but not RTS, so the core's `(bool)cdc()` would never see it.
+    //
+    // A frame sent right on the DTR edge can still be lost: the host side
+    // (pyserial, .NET SerialPort) purges its RX buffer during/after open, and
+    // the reader may not be running yet. So Info is repeated at kInfoResendMs
+    // after the edge until the host has sent us anything (from then on it can
+    // simply ask with GET_INFO and gets an answer, see send()).
+    static constexpr uint32_t kInfoResendMs[] = {250, 1000, 2500};
     static bool was_connected = false;
-    bool connected = DiyUsb::cdc();
-    if (connected && !was_connected) send_info();
+    static uint32_t connected_at_ms = 0;
+    static uint8_t info_resends_done = 0;
+    bool connected = DiyUsb::host_connected();
+    if (connected && !was_connected) {
+        connected_at_ms = now;
+        info_resends_done = 0;
+        host_frame_seen = false;
+        send_info();
+    } else if (connected && !host_frame_seen &&
+               info_resends_done < sizeof(kInfoResendMs) / sizeof(kInfoResendMs[0]) &&
+               now - connected_at_ms >= kInfoResendMs[info_resends_done]) {
+        info_resends_done++;
+        send_info();
+    }
     if (!connected) streaming = false;
     was_connected = connected;
 

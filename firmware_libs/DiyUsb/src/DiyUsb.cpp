@@ -116,9 +116,21 @@ static void on_cdc_line_coding(void *, esp_event_base_t, int32_t, void *event_da
     }
 }
 
+// Our only CDC function, so CDC instance 0. TinyUSB's tud_cdc_n_* functions take
+// this CDC instance index (the same index USBCDC stores in `itf`), not the USB
+// interface number.
+static constexpr uint8_t kCdcInstance = 0;
+
 USBCDC &cdc() {
-    static USBCDC instance;
+    static USBCDC instance(kCdcInstance);
     return instance;
+}
+
+// DTR only, straight from TinyUSB (cdc_device.h, via esp32-hal-tinyusb.h ->
+// tusb.h): the same test USBCDC::write() uses. See DiyUsb.h for why the core's
+// operator bool (DTR && RTS) must not be used with our plugin.
+bool host_connected() {
+    return tud_cdc_n_connected(kCdcInstance);
 }
 
 void begin_cdc(size_t rx_buffer_size, uint32_t read_timeout_ms) {

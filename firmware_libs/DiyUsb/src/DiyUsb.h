@@ -24,6 +24,19 @@ namespace DiyUsb {
 // start().
 USBCDC &cdc();
 
+// True while a USB host has our CDC port open, i.e. asserts DTR. Use THIS for
+// every "is the plugin listening?" decision, never `(bool)cdc()`:
+//  - USBCDC::operator bool returns the core's `connected` flag, which
+//    _onLineState sets only when DTR AND RTS are both high (and clears on !DTR).
+//  - The SimHub plugin deliberately raises DTR only (AsyncSerial.cs: toggling
+//    RTS is half of the esptool reset sequence), so RTS is whatever the previous
+//    user of the port left behind. With RTS low, `(bool)cdc()` stays false
+//    forever: no Info on open, replies suppressed -- plugin stuck at
+//    "connecting" until a replug (hardware-proven 2026-12-18, grip 0.2.4).
+//  - USBCDC::write() gates on tud_cdc_n_connected() (DTR only), so this matches
+//    exactly when bytes can actually reach the host.
+bool host_connected();
+
 // Brings the CDC interface up:
 //  - non-blocking TX (a host that has the port open but doesn't read must cost
 //    a dropped frame, not a 250 ms busy-wait),

@@ -694,6 +694,24 @@ Where the implementation differs from or adds to the text above:
   the 810 px tab); Apply → accept → clean round trip and a rejection on a real
   board; live values next to rows; the tab-leave reminder.
 
+### 13.5 Fix: host detection by DTR only (firmware 0.2.5, 2026-12-18)
+
+- **Bug (hardware-proven):** up to 0.2.4 the send gate and the Info-on-open edge
+  used `(bool)DiyUsb::cdc()`. In core 3.3.12 that is USBCDC's own `connected`
+  flag, set only when DTR **and** RTS are high; `write()` itself only needs DTR
+  (`tud_cdc_n_connected`). The plugin raises DTR only (`AsyncSerial.cs`), so
+  with RTS low the grip never answered (probe: DTR=1/RTS=0 → 0 bytes, RTS=1 →
+  Info). Symptom: HID live, tab stuck at "connecting" until a replug.
+- **Firmware 0.2.5:** `DiyUsb::host_connected()` (DTR only) for the send gate
+  and the connect edge. Info is sent on the DTR edge and repeated 250 ms, 1 s
+  and 2.5 s later until the host sends any valid frame: a frame sent right on
+  the edge can be purged by the host's open.
+- **Plugin:** InputController ports open with RTS raised too, so ≤ 0.2.4 grips
+  work without reflashing (safe: their reboot trigger is off via
+  `enableReboot(false)`; FFB ports stay DTR-only). Safety net: no Info 3 s after
+  open → GET_INFO again; 6 s → "No answer from controller, reopening COMx",
+  reopens backed off 2 → 30 s.
+
 ## 14. Risks / notes
 
 - **Bricking by config:** covered by §6. Test the safe-mode path explicitly

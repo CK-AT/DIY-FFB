@@ -62,6 +62,10 @@ namespace ProtbufTest
                 // (!dtr,rts) -> (dtr,rts) -> (dtr,!rts) -> (!dtr,!rts) reboots the
                 // chip into the bootloader. Raising DTR alone cannot walk that
                 // sequence; raising both would sit one transition away from it.
+                // Firmware must therefore detect the host by DTR alone
+                // (DiyUsb::host_connected), never by USBCDC's operator bool, which
+                // needs DTR AND RTS. Only InputControllerConnection sets RtsEnable
+                // (for grips <= 0.2.4, whose reboot trigger is off); see there.
                 port.DtrEnable = true;
                 port.Open();
                 cts.Cancel();
