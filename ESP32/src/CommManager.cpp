@@ -20,6 +20,36 @@ QueueHandle_t _log_queue_data;
 
 namespace {
 constexpr uint32_t k_ota_wifi_timeout_us = 20000000;
+
+// WiFi diagnostics for OTA. The disconnect event fires on the Arduino event task;
+// it only records the reason here, the OTA state machine logs it from its own task.
+volatile uint8_t s_wifi_last_reason = 0;
+volatile uint32_t s_wifi_fail_count = 0;
+uint32_t s_wifi_fail_logged = 0;
+uint8_t s_wifi_reason_logged = 0;
+bool s_wifi_event_registered = false;
+
+void on_wifi_sta_disconnected(arduino_event_id_t, arduino_event_info_t info) {
+    s_wifi_last_reason = info.wifi_sta_disconnected.reason;
+    s_wifi_fail_count = s_wifi_fail_count + 1;
+}
+
+const char *wifi_reason_name(uint8_t reason) {
+    switch (reason) {
+        case WIFI_REASON_NO_AP_FOUND: return "no AP with this SSID found";
+        case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY: return "no AP with compatible security (2.4 GHz WPA2/WPA3?)";
+        case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD: return "AP security below WPA2";
+        case WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD: return "AP signal too weak";
+        case WIFI_REASON_AUTH_FAIL: return "authentication failed";
+        case WIFI_REASON_AUTH_EXPIRE: return "authentication expired";
+        case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+        case WIFI_REASON_HANDSHAKE_TIMEOUT: return "handshake timeout (wrong password?)";
+        case WIFI_REASON_ASSOC_FAIL: return "association failed";
+        case WIFI_REASON_BEACON_TIMEOUT: return "beacon timeout (signal lost)";
+        case WIFI_REASON_CONNECTION_FAIL: return "connection failed";
+        default: return "other";
+    }
+}
 constexpr uint32_t k_axis_ota_quiet_window_us = 180000000;
 constexpr uint8_t k_force_pos_decimation = 10;
 
@@ -170,16 +200,42 @@ void CommManager::update_ota_state() {
             if ((micros() - _ti_ota_state) > 100000) {
                 // TODO: Deinit ESPNow
                 LogOutput::printf("OTA: Initializing WiFi...");
+                if (!s_wifi_event_registered) {
+                    WiFi.onEvent(on_wifi_sta_disconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+                    s_wifi_event_registered = true;
+                }
+                s_wifi_fail_count = 0;
+                s_wifi_fail_logged = 0;
+                s_wifi_reason_logged = 0;
+                // Scan all channels and join the strongest AP for the SSID. The core's
+                // default FAST_SCAN takes the FIRST AP found (lowest channel), however
+                // weak -- with several access points / mesh nodes that can be a distant
+                // one the gateway never manages to associate with.
+                WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+                WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
                 WiFi.begin(_wifi_info.ssid, _wifi_info.password);
                 switch_ota_state(OTA_WAIT_FOR_WIFI);
             }
             break;
         case OTA_WAIT_FOR_WIFI:
+            // Log each failed attempt whose reason differs from the last one logged
+            // (the core retries on its own; identical retries would only spam).
+            if (s_wifi_fail_count != s_wifi_fail_logged) {
+                uint8_t reason = s_wifi_last_reason;
+                s_wifi_fail_logged = s_wifi_fail_count;
+                if (reason != s_wifi_reason_logged) {
+                    s_wifi_reason_logged = reason;
+                    LogOutput::printf("OTA: WiFi attempt failed: %s (reason %u)", wifi_reason_name(reason), (unsigned)reason);
+                }
+            }
             if (WiFi.isConnected()) {
-                LogOutput::printf("OTA: WiFi online");
+                LogOutput::printf("OTA: WiFi online (channel %d, RSSI %d dBm, AP %s)", (int)WiFi.channel(), (int)WiFi.RSSI(),
+                                  WiFi.BSSIDstr().c_str());
                 switch_ota_state(OTA_CHECK);
             } else if ((micros() - _ti_ota_state) > k_ota_wifi_timeout_us) {
-                LogOutput::printf("OTA: Failed to connect to WiFi within %u s", static_cast<unsigned>(k_ota_wifi_timeout_us / 1000000));
+                LogOutput::printf("OTA: Failed to connect to WiFi within %u s (%u failed attempts, last: %s)",
+                                  static_cast<unsigned>(k_ota_wifi_timeout_us / 1000000), (unsigned)s_wifi_fail_count,
+                                  s_wifi_fail_count ? wifi_reason_name(s_wifi_last_reason) : "no response");
                 switch_ota_state(OTA_ERROR);
             }
             break;
