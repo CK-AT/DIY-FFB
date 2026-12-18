@@ -24,6 +24,14 @@ message and pulls over plain HTTP (§4). Only the gateway and the plugin change.
 - [Plan 29](29_usb_port_detection_and_flasher.md): USB flasher, `.ffbota`, gateway yield (`SuspendGateway()`).
 - [Plan 30 §10.1](30_input_controller.md): nanopb static-union size concern for `Message`.
 
+**Decisions (2026-12-18, user took the recommendations):**
+- new firmware turns servo torque **off** during OTA (§6.1); 0.4.x keeps holding;
+- auto-start after a gateway USB flash **on by default**, gated by the confirmation dialog (§2.1);
+- v1 updates axes **one at a time**; parallel stays optional until phase 3 shows the gateway's supply copes;
+- AP TX power starts at **8.5 dBm**, raised only if the RSSI axes log on join says so;
+- same-version reinstall only via **`force`**;
+- if `reset_reason` shows BROWNOUT, the fix is hardware (supply / bulk capacitance).
+
 ---
 
 ## 1. Why
@@ -325,7 +333,7 @@ and **the controls can move**. This plan cannot change 0.4.x behaviour.
 
 **Recommendation for new firmware:** torque off (`servo->disable()`) whenever
 OTA is active. Nothing gains from holding, and a held axis fights a hand or
-foot. **Open decision.** The confirmation dialog says: "Axes stop force
+foot. **Decided: torque off in new firmware.** The confirmation dialog says: "Axes stop force
 feedback, reboot and re-home one after another. Keep hands and feet off the
 controls." While a session runs the plugin stops sending FFB, and the gateway
 drops FFB to axes.
@@ -503,13 +511,10 @@ first draft of this plan, in short:
 
 ## 11. Risks / open questions
 
-- **Servo during OTA: hold (today, fixed in 0.4.x) or torque off in new
-  firmware?** Recommendation: torque off (§6.1).
-- **Auto-start after a gateway USB flash, default on?** Recommendation: yes,
-  with the confirmation dialog as the gate.
-- **Sequential (v1) vs parallel by default.** Sequential is ~2–2.5 min for 4
-  axes but loads the gateway least. Decide after phase 3 measures gateway
-  brown-outs.
+- ~~Servo during OTA~~: decided, torque off in new firmware (§6.1).
+- ~~Auto-start after a gateway USB flash~~: decided, on, gated by the dialog.
+- **Sequential (v1) vs parallel by default**: v1 sequential (decided);
+  revisit parallel after phase 3 measures gateway brown-outs.
 - **AP TX power 8.5 dBm** is a guess for 1–2 m with antennas. Phase 3 logs
   axis RSSI. Raise it only if joins fail.
 - **Gateway brown-outs** (the unexplained USB drops) could surface as session
