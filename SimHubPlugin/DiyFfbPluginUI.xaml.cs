@@ -2300,6 +2300,16 @@ namespace DiyFfb
             UiLogLevel level = rebooted && abnormal ? UiLogLevel.Error : (rebooted ? UiLogLevel.Warning : UiLogLevel.Info);
             AppendUiLog(text, level, fromGateway ? UiLogSourceKind.Gateway : UiLogSourceKind.Axis,
                         fromGateway ? (int)info.GatewayId : (int)info.AxisId);
+
+            // Firmware >= 0.4.6 (Plan 31 phase 0): an OTA'd image that resets before
+            // its self-test confirmed it is rolled back by the bootloader. The flag
+            // comes from otadata, so it repeats on every connect until the next OTA.
+            if (info.RolledBack)
+            {
+                AppendUiLog($"{who}: last firmware update was ROLLED BACK (new image failed its self-test), still running v{info.FwVersion}",
+                            UiLogLevel.Error, fromGateway ? UiLogSourceKind.Gateway : UiLogSourceKind.Axis,
+                            fromGateway ? (int)info.GatewayId : (int)info.AxisId);
+            }
         }
 
         private void SetDebugOutput(string message, UiLogLevel level = UiLogLevel.Info)

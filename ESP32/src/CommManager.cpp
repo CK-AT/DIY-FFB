@@ -5,6 +5,8 @@
 #include <Esp.h>
 #include <Joystick_ESP32S2.h>
 #include <LogOutput.h>
+#include <OtaRollback.h>
+#include <OtaSelfTest.h>
 #include <SerialManager.h>
 #include <Version.h>
 #include <Version_Board.h>
@@ -173,7 +175,83 @@ void CommManager::periodic_task_func(void) {
     }
     update_joystick_state();
     update_ota_state();
+    update_ota_self_test();
     pump_log(5);
+}
+
+// Plan 31 phase 0: decide when an OTA-installed image (PENDING_VERIFY) is good
+// enough to keep. Until then any reset rolls it back (see OtaRollback.cpp);
+// conditions and timings are in OtaSelfTest.h. Runs on CommManagerTask, which
+// owns all inputs except the physics heartbeat (a counter, sampled here).
+void CommManager::update_ota_self_test() {
+    if (_self_test_done || !OtaRollback::pending_verify()) return;
+    uint32_t now_ms = millis();
+    if ((now_ms - _ti_last_self_test_ms) < 250) return;
+    _ti_last_self_test_ms = now_ms;
+
+    uint32_t heartbeat = _physics_heartbeat;
+    if (heartbeat != _physics_heartbeat_seen) {
+        _physics_heartbeat_seen = heartbeat;
+        _ti_physics_heartbeat_ms = now_ms;
+    }
+
+    OtaSelfTest::Inputs in;
+    in.uptime_ms = now_ms;
+    in.pending_verify = true;
+    in.ota_active = (_ota_state != OTA_IDLE);
+    in.setup_done = _setup_done;
+    in.role = !_config_manager_initialized ? OtaSelfTest::Role::Unknown
+              : (_is_axis ? OtaSelfTest::Role::Axis : OtaSelfTest::Role::Gateway);
+    in.physics_started = _physics_task_started;
+    in.physics_run_ms = _physics_task_started ? (now_ms - _physics_start_ms) : 0;
+    in.physics_idle_ms = (_physics_heartbeat_seen != 0) ? (now_ms - _ti_physics_heartbeat_ms) : UINT32_MAX;
+    if (in.role == OtaSelfTest::Role::Axis) {
+        in.can_online = can_manager.is_bus_online();
+        in.gateway_seen = can_manager.is_gateway_online();
+    } else if (in.role == OtaSelfTest::Role::Gateway) {
+        in.usb_host = (bool)DiyUsb::cdc();
+        // "CAN up" on the gateway means an axis answered: the bus state alone
+        // reads ONLINE without any peer (see CANManager::is_bus_online).
+        for (uint8_t axis_idx = 0; axis_idx < MessageTools::MAX_AXES_COUNT; axis_idx++) {
+            if (can_manager.is_online(MessageTools::axis_id_from_index(axis_idx))) {
+                in.axis_seen = true;
+                break;
+            }
+        }
+    }
+
+    OtaSelfTest::Decision decision = OtaSelfTest::evaluate(in);
+    if (decision == OtaSelfTest::Decision::ValidHealthy || decision == OtaSelfTest::Decision::ValidFallback) {
+        bool fallback = (decision == OtaSelfTest::Decision::ValidFallback);
+        _self_test_done = true;
+        char line[MAX_LOG_LINE_LENGTH] = {};
+        if (!OtaRollback::mark_valid(fallback)) {
+            snprintf(line, sizeof(line), "OTA self-test: esp_ota_mark_app_valid_cancel_rollback FAILED, v%s rolls back at the next reset", VERSION);
+        } else if (fallback) {
+            snprintf(line, sizeof(line), "OTA self-test: v%s marked valid by the %u s bench fallback (missing: %s)", VERSION,
+                     (unsigned)(OtaSelfTest::k_fallback_uptime_ms / 1000), OtaSelfTest::missing(in));
+        } else if (in.role == OtaSelfTest::Role::Axis) {
+            snprintf(line, sizeof(line), "OTA self-test: v%s marked valid after %.1f s (physics running, CAN online, gateway seen)", VERSION,
+                     now_ms / 1000.0f);
+        } else {
+            snprintf(line, sizeof(line), "OTA self-test: v%s marked valid after %.1f s (%s%s%s)", VERSION, now_ms / 1000.0f,
+                     in.usb_host ? "USB host" : "", (in.usb_host && in.axis_seen) ? ", " : "", in.axis_seen ? "axis on CAN" : "");
+        }
+        // UART0 too: the line that matters when the USB side is the problem.
+        Serial.printf("%s\n", line);
+        LogOutput::printf("%s", line);
+        return;
+    }
+    // Only reachable without validation if a basic condition fails (no role,
+    // physics dead): say once that this image will not survive a reset.
+    if (!_self_test_stuck_logged && in.uptime_ms >= OtaSelfTest::k_fallback_uptime_ms) {
+        _self_test_stuck_logged = true;
+        char line[MAX_LOG_LINE_LENGTH] = {};
+        snprintf(line, sizeof(line), "OTA self-test: v%s still unconfirmed after %u s (%s), rolls back at the next reset", VERSION,
+                 (unsigned)(in.uptime_ms / 1000), OtaSelfTest::missing(in));
+        Serial.printf("%s\n", line);
+        LogOutput::printf("%s", line);
+    }
 }
 
 void CommManager::setup_joystick() {
@@ -419,6 +497,9 @@ void CommManager::build_device_info_message(Message &msg) {
 
     copy_string(msg.payload.device_info.reset_reason, sizeof(msg.payload.device_info.reset_reason), reset_reason_name());
     msg.payload.device_info.uptime_s = (uint32_t)(esp_timer_get_time() / 1000000ULL);
+    // Bit 0 (DEVICE_CAPABILITY_SERVES_OTA_AP) stays clear until Plan 31 phase 1.
+    msg.payload.device_info.capabilities = DeviceCapability_DEVICE_CAPABILITY_OTA_SELF_TEST;
+    msg.payload.device_info.rolled_back = OtaRollback::rolled_back();
 }
 
 // Starts the actual join after the diagnostic scan.
@@ -620,6 +701,14 @@ void CommManager::on_gateway_message(const Message &msg, const uint8_t *protobuf
                 _axis_ota_quiet_until = micros() + k_axis_ota_quiet_window_us;
             }
             if ((is_gateway() && target_gateway) || (!is_gateway() && target_axes)) {
+                // Arduino's Update writes the passive slot directly, skipping
+                // esp_ota_begin()'s PENDING_VERIFY guard. That slot holds the
+                // only known-good image while this one is unconfirmed; replacing
+                // it would leave nothing valid to roll back to.
+                if (OtaRollback::pending_verify()) {
+                    LogOutput::printf("OTA: refused, v%s is not confirmed yet (self-test pending); retry in a few seconds", VERSION);
+                    break;
+                }
                 ota.AllowDowngrades(msg.payload.start_ota_update.allow_downgrades);
                 _wifi_info = msg.payload.start_ota_update.wifi_info;
                 _ota_url = msg.payload.start_ota_update.info_json_url;

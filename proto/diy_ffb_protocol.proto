@@ -684,6 +684,19 @@ message DeviceInfo {
   // USB drops (the boot banner is printed while the console port is gone).
   string reset_reason = 8;
   uint32 uptime_s = 9;
+  // Bitmask of DeviceCapability values. Firmware before 0.4.6 sends 0.
+  uint32 capabilities = 10;
+  // The most recent OTA install was rejected by the bootloader's rollback (it
+  // reset before the self-test confirmed it) and the previous image is running.
+  // Derived from otadata: stays set across reboots until the next OTA install.
+  bool rolled_back = 11;
+}
+
+// Bit flags for DeviceInfo.capabilities (Plan 31 §7.1).
+enum DeviceCapability {
+  DEVICE_CAPABILITY_NONE = 0;
+  DEVICE_CAPABILITY_SERVES_OTA_AP = 1;  // gateway serves its own image over a SoftAP (Plan 31 phase 1+)
+  DEVICE_CAPABILITY_OTA_SELF_TEST = 2;  // OTA images confirmed by a self-test, real rollback (Plan 31 phase 0)
 }
 
 message DeviceInfoRequest {

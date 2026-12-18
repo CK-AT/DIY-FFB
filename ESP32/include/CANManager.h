@@ -109,6 +109,11 @@ class CANManager : public ICommChannel {
         bool is_gateway_online(void) override {
             return _gateway_online;
         };
+        // Controller state only (not BUS_OFF): it reads ONLINE right after setup
+        // even with no peer on the bus, so it is no evidence of a link by itself.
+        bool is_bus_online(void) {
+            return bus_state == BusState::ONLINE;
+        }
         /* Gateway related */
         bool send_message_to_axis(AxisID axis_id, const Message &message, const uint8_t *raw_data, size_t len_raw_data) override;
         bool send_dds_sync(float dds1_hz, float dds1_phase,

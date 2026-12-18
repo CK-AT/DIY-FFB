@@ -321,6 +321,65 @@ Consequences for this plan:
 - Axes running 0.4.x keep the old "valid immediately" behaviour until they have
   received a phase-0 image once.
 
+### 5.1 As implemented (firmware 0.4.6)
+
+Code: `OtaSelfTest.h` (pure decision, native test `test_ota_self_test_native`),
+`OtaRollback.cpp` (hook override, otadata glue), `CommManager::update_ota_self_test()`
+(polled every 250 ms on CommManagerTask).
+
+**IDF semantics relied on** (bootloader with `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`):
+`Update.end()` → `esp_ota_set_boot_partition()` writes a new otadata entry in
+state `NEW`. On the next boot the bootloader first turns every entry still in
+`PENDING_VERIFY` into `ABORTED`, then boots the valid entry with the highest
+sequence; a selected `NEW` entry becomes `PENDING_VERIFY`. So the image is
+rolled back by **any** reset before it is confirmed (panic, WDT, brown-out,
+power cycle, `ESP.restart()`), not by the crash as such; there is no second
+attempt. USB/serial-flashed images have no otadata entry for their slot
+(`esp_ota_get_state_partition` → `ESP_ERR_NOT_FOUND`, shown as `UNDEFINED`)
+and never take part.
+
+**Conditions** (all times since boot):
+- *Healthy:* uptime ≥ 10 s, `setup()` returned, role known, no OTA running, and
+  - axis: physics loop started ≥ 10 s ago and its per-iteration heartbeat is
+    < 1 s old, CAN controller `ONLINE` (not `BUS_OFF`) and the gateway's pings
+    seen (`CANManager::is_gateway_online`, 200 ms timeout);
+  - gateway: USB host has the CDC port open (DTR) **or** at least one axis is
+    online on CAN.
+- *Bench fallback:* the same minus the bus/host condition, at uptime ≥ 120 s.
+- *Never:* without `setup()` done, a known role or (axis) a live physics loop
+  the image stays unconfirmed; at 120 s this is logged once ("rolls back at the
+  next reset"). There is no active rollback: a running-but-broken board keeps
+  running until its next reset.
+
+**Deviations from the text above, and why:**
+- *Gateway "CAN online" = an axis is online.* `CANManager`'s bus state reads
+  `ONLINE` right after setup with no peer on the bus, so it proves nothing.
+- *`rolled_back` comes from otadata only* (`esp_ota_get_last_invalid_partition()`
+  ≠ running slot, running slot not pending), not from the reset reason: the
+  reset that triggers a rollback may be a plain power cycle, and the
+  rolled-back boot's own reset reason says nothing about it. An NVS/RTC flag
+  can't see the bootloader's decision either. Consequence: the flag is
+  **persistent** — it means "the most recent OTA install was rejected" and
+  stays set across reboots until the next OTA install overwrites that otadata
+  entry.
+- *OTA is refused while the running image is `PENDING_VERIFY`* (new). Arduino's
+  `Update` writes the passive slot directly and skips `esp_ota_begin()`'s
+  pending-verify guard; that slot holds the only known-good image, so
+  overwriting it before the self-test passed could leave nothing to roll back
+  to. A request in the first 10–120 s after an update logs "OTA: refused …".
+- *Capabilities are a proto enum* `DeviceCapability` (`SERVES_OTA_AP = 1`,
+  `OTA_SELF_TEST = 2`); 0.4.6 sends 2. Bit 0 is reserved for phase 1.
+
+**Logging:** UART0 `Boot: v… part=… ota_state=… reset_reason=… selftest=pending|n/a
+rolled_back=0|1 [rejected=appN]`; an "OTA self-test: v… marked valid after X s
+(…)" / "…by the 120 s bench fallback (missing: …)" line on UART0 and LogOutput;
+the plugin logs `rolled_back` at Error level on every DeviceInfo.
+
+**Bench test hook:** `-DOTA_ROLLBACK_TEST_PANIC_MS=3000` makes `loop()` call
+`abort()` 3 s after boot (the §9 "panics 3 s after boot" image). A simpler
+provocation needs no special build: power-cycle a board within 10 s of an OTA
+install.
+
 ## 6. Safety
 
 ### 6.1 Servos during the update
@@ -388,7 +447,7 @@ message OtaSessionStatus {                              // gateway → plugin, �
 }
 // Message.payload: OtaSessionStatus ota_session_status = 15;
 // DeviceInfo:      uint32 capabilities = 10;  // bit0 serves OTA as AP; bit1 phase-0 self-test
-//                  bool rolled_back = 11;
+//                  bool rolled_back = 11;      // both already added in phase 0 (0.4.6), see §5.1
 ```
 - **The session stop** is a `StartOtaUpdate` with the new target and
   `target_axis_id = AXIS_UNDEFINED`. No extra message.
@@ -477,7 +536,7 @@ logs the scan and RSSI ([CommManager.cpp:260, 291](../../ESP32/src/CommManager.c
 
 | Phase | Scope | Exit criterion |
 |---|---|---|
-| **0** | Self-test + valid-marking + `rolled_back` (§5) | A panicking test build installed by OTA rolls back; a good build is `VALID` after ~10 s; USB-flashed builds unaffected |
+| **0** | Self-test + valid-marking + `rolled_back` (§5, §5.1) — **done in 0.4.6, compile + native tests only; hardware test deferred** | A panicking test build installed by OTA rolls back; a good build is `VALID` after ~10 s; USB-flashed builds unaffected |
 | **1** | Gateway: image verify/MD5/mmap, SoftAP (channel pick, TX power, random creds), own HTTP server, `AXES_FROM_GATEWAY` handling + relay, session timeouts. Debug serial command to trigger | One unchanged 0.4.5 axis updates from the gateway on the bench; MD5/length check; download time measured |
 | **2** | Proto (§7.1) + plugin: coordinator mode, `OtaSessionStatus` progress, source choice, USB Flash dialog checkbox, confirmation dialog | From SimHub: USB-flash the gateway → all axes updated one by one → every DeviceInfo equals the gateway's; an old gateway is reported within 3 s |
 | **3** | Rig validation + fault injection table | All rows pass; RSSI at the rig logged; no gateway brown-out (reset_reason) across 10 full runs |

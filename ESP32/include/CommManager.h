@@ -58,7 +58,17 @@ class CommManager {
             return active_uplink_channel != nullptr;
         }
         void on_physics_task_start(void) {
+            _physics_start_ms = millis();
             _physics_task_started = true;
+        }
+        // Called once per physics loop iteration (core 1). Only a counter bump;
+        // the OTA self-test samples it from CommManagerTask to see the loop alive.
+        void on_physics_task_tick(void) {
+            _physics_heartbeat = _physics_heartbeat + 1;
+        }
+        // End of setup(): one of the OTA self-test conditions.
+        void on_setup_done(void) {
+            _setup_done = true;
         }
         bool calc_input_force_sum(const AxisID *linked_axes, float &input_force);
         bool calc_input_force_sum(float &input_force);
@@ -123,6 +133,7 @@ class CommManager {
             _ti_joystick_state = micros();
         }
         void update_ota_state();
+        void update_ota_self_test();
         void switch_ota_state(CommManager::OtaState new_state) {
             _ota_state = new_state;
             _ti_ota_state = micros();
@@ -181,4 +192,13 @@ class CommManager {
         bool _device_info_sent = false;
         bool _host_connected = false;  // gateway: USB CDC DTR seen last loop
         uint32_t _axis_ota_quiet_until = 0;
+        // OTA self-test (Plan 31 phase 0), see update_ota_self_test()
+        volatile bool _setup_done = false;
+        volatile uint32_t _physics_heartbeat = 0;
+        volatile uint32_t _physics_start_ms = 0;
+        uint32_t _physics_heartbeat_seen = 0;
+        uint32_t _ti_physics_heartbeat_ms = 0;
+        uint32_t _ti_last_self_test_ms = 0;
+        bool _self_test_done = false;
+        bool _self_test_stuck_logged = false;
 };

@@ -20,6 +20,7 @@
 #include "IFunction.h"
 #include "Physics.h"
 #include "OscillationGuard.h"
+#include "OtaRollback.h"
 #include "StaticBalancer.h"
 #include "Version.h"
 #include "Version_Board.h"
@@ -339,27 +340,24 @@ void setup() {
     // 1200 baud -> ROM bootloader. RX buffer matches SerialManager's frame size.
     DiyUsb::begin_cdc(1024, 5);
 
-    // OTA boot diagnostic: which slot booted, its rollback state, and why we last
-    // reset. A freshly-OTA'd image that got rolled back shows up here as the OLD
-    // partition (e.g. app0) with a fault reset_reason (PANIC/TASK_WDT/INT_WDT) and
-    // a VALID state — i.e. it never reached initArduino's mark-app-valid before
-    // resetting in the PENDING_VERIFY window. A clean stick shows the NEW partition.
+    // OTA boot diagnostic: which slot booted, its otadata state, why we last
+    // reset, and the rollback self-test (Plan 31 phase 0, OtaRollback.cpp).
+    // An OTA'd image boots PENDING_VERIFY and stays so until the self-test in
+    // CommManagerTask confirms it (selftest=pending here; the outcome follows
+    // as its own "OTA self-test: ..." line). If it resets before that, the
+    // bootloader boots the previous slot: rolled_back=1 names the rejected
+    // slot. USB/serial-flashed images show UNDEFINED and selftest=n/a.
+    OtaRollback::init();
     {
         const esp_partition_t *running = esp_ota_get_running_partition();
-        esp_ota_img_states_t ota_state = ESP_OTA_IMG_UNDEFINED;
-        if (running) esp_ota_get_state_partition(running, &ota_state);
-        const char *state_str =
-            ota_state == ESP_OTA_IMG_NEW            ? "NEW" :
-            ota_state == ESP_OTA_IMG_PENDING_VERIFY ? "PENDING_VERIFY" :
-            ota_state == ESP_OTA_IMG_VALID          ? "VALID" :
-            ota_state == ESP_OTA_IMG_INVALID        ? "INVALID" :
-            ota_state == ESP_OTA_IMG_ABORTED        ? "ABORTED" : "UNDEFINED";
         esp_reset_reason_t rr = esp_reset_reason();
         const char *rr_str = CommManager::reset_reason_name();
         // Serial is UART0 -> CH343, the diagnostic/panic console, so this line is
         // readable even when the USB side never came up.
-        Serial.printf("Boot: v%s part=%s ota_state=%s reset_reason=%s(%d)\n",
-                          VERSION, running ? running->label : "?", state_str, rr_str, (int)rr);
+        Serial.printf("Boot: v%s part=%s ota_state=%s reset_reason=%s(%d) selftest=%s rolled_back=%d%s%s\n",
+                      VERSION, running ? running->label : "?", OtaRollback::boot_state_name(), rr_str, (int)rr,
+                      OtaRollback::self_test_outcome(), OtaRollback::rolled_back() ? 1 : 0,
+                      OtaRollback::rolled_back() ? " rejected=" : "", OtaRollback::rejected_label());
     }
 
     CommManager::CANConfig can_config = {.baud_rate = 1000, .tx_pin = CAN_TX, .rx_pin = CAN_RX};
@@ -376,6 +374,13 @@ void setup() {
     comm_manager.setup(protocol_stream, can_config, &config_manager, on_ffb_action, on_axis_action, on_dds_sync);
 #endif
     comm_manager.set_ota_state_callback(on_ota_state_change);
+    if (OtaRollback::rolled_back()) {
+        LogOutput::printf("OTA: the last update was ROLLED BACK (slot %s rejected by the bootloader), running v%s",
+                          OtaRollback::rejected_label(), VERSION);
+    }
+    if (OtaRollback::pending_verify()) {
+        LogOutput::printf("OTA: v%s is unconfirmed (PENDING_VERIFY), self-test running; a reset before it passes rolls back", VERSION);
+    }
 
     LogOutput::printf("**************************************************************************************************************");
     LogOutput::printf("This work is licensed under a Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International License.");
@@ -481,6 +486,7 @@ void setup() {
     }
 
     LogOutput::printf("Setup: done");
+    comm_manager.on_setup_done();
 }
 
 /**********************************************************************************************/
@@ -491,6 +497,14 @@ void setup() {
 unsigned long joystick_state_last_update = millis();
 void loop() {
     delay(1000);
+#ifdef OTA_ROLLBACK_TEST_PANIC_MS
+    // Bench test for the OTA rollback (Plan 31 phase 0) only: a build with this
+    // flag panics N ms after boot, so installed by OTA it must be rolled back.
+    if (millis() > OTA_ROLLBACK_TEST_PANIC_MS) {
+        Serial.printf("OTA rollback test: deliberate panic at %lu ms\n", (unsigned long)millis());
+        abort();
+    }
+#endif
 #ifdef RGB_LED
     if (config_manager.get_mode() == ConfigManager::MODE_GATEWAY_ONLY) {
         pixels.SetPixelColor(0, k_green);
@@ -570,6 +584,7 @@ void physics_task_func(void *pv_parameters) {
 
     for (;;) {
         esp_task_wdt_reset();
+        comm_manager.on_physics_task_tick();  // OTA self-test heartbeat
         if (ulTaskNotifyTake(pdTRUE, 10) == 0) {
             continue;
         }
