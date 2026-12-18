@@ -31,15 +31,10 @@ constexpr uint32_t k_worker_stack = 4096;
 constexpr UBaseType_t k_task_priority = 2;
 constexpr BaseType_t k_task_core = 1;
 
-struct AxisCounters {
-        std::atomic<uint32_t> json_hits{0};
-        std::atomic<uint32_t> bin_requests{0};
-        std::atomic<uint32_t> bin_aborts{0};
-        std::atomic<bool> bin_complete{false};
-        std::atomic<uint32_t> bytes_sent{0};
-};
-
-AxisCounters s_axes[OtaHttp::k_max_axis];
+// Per-axis accounting; only the most recent transfer of an axis counts
+// (OtaAp::AxisCounters, natively tested), so a stale worker of an earlier
+// attempt can't fail or complete the current one.
+OtaAp::AxisCounters s_axes[OtaHttp::k_max_axis];
 std::atomic<uint8_t> s_allowed_mask{0};
 std::atomic<uint8_t> s_force_mask{0};
 std::atomic<uint32_t> s_last_request_ms{0};
@@ -72,8 +67,15 @@ bool would_block(void) {
     return errno == EAGAIN || errno == EWOULDBLOCK;
 }
 
+// Progress sink of one firmware.bin transfer: writes only while it is the
+// axis' current transfer.
+struct Progress {
+        OtaAp::AxisCounters *counters;
+        uint32_t generation;
+};
+
 // Sends all of buf; false on error, stop request or a stall.
-bool send_all(int fd, const uint8_t *buf, size_t len, std::atomic<uint32_t> *progress) {
+bool send_all(int fd, const uint8_t *buf, size_t len, const Progress *progress) {
     size_t off = 0;
     uint32_t t_progress = millis();
     while (off < len) {
@@ -84,7 +86,7 @@ bool send_all(int fd, const uint8_t *buf, size_t len, std::atomic<uint32_t> *pro
         if (n > 0) {
             off += (size_t)n;
             t_progress = millis();
-            if (progress) progress->store((uint32_t)off);
+            if (progress) progress->counters->progress(progress->generation, (uint32_t)off);
         } else if (n < 0 && would_block()) {
             if (millis() - t_progress > k_send_stall_ms) return false;
         } else {
@@ -158,7 +160,7 @@ void handle_client(int fd) {
         send_status(fd, 403);
         return;
     }
-    AxisCounters &c = s_axes[r.axis - 1];
+    OtaAp::AxisCounters &c = s_axes[r.axis - 1];
     char header[OtaHttp::k_header_max_len];
 
     if (r.route == OtaHttp::Route::InfoJson) {
@@ -171,7 +173,7 @@ void handle_client(int fd) {
             return;
         }
         if (send_text(fd, header, hlen) && (r.head || send_text(fd, json, jlen))) {
-            if (!r.head) c.json_hits++;
+            if (!r.head) c.json_served();
         }
         OtaApServer::log_line("OTA AP: axis %u fetched update_info.json (Version \"%s\")", (unsigned)r.axis, force ? "" : s_version);
         return;
@@ -183,17 +185,15 @@ void handle_client(int fd) {
         send_text(fd, header, hlen);
         return;
     }
-    c.bytes_sent = 0;
-    c.bin_complete = false;
-    c.bin_requests++;
-    OtaApServer::log_line("OTA AP: axis %u downloading firmware.bin (%lu B)", (unsigned)r.axis, (unsigned long)s_image.len);
-    bool ok = send_text(fd, header, hlen) && send_all(fd, s_image.data, s_image.len, &c.bytes_sent);
-    if (ok) {
-        c.bin_complete = true;
-    } else {
-        c.bin_aborts++;
-        OtaApServer::log_line("OTA AP: axis %u download ended early at %lu/%lu B%s", (unsigned)r.axis, (unsigned long)c.bytes_sent.load(),
-                          (unsigned long)s_image.len, s_stop ? " (session stopped)" : "");
+    Progress progress = {&c, c.begin_transfer()};
+    OtaApServer::log_line("OTA AP: axis %u downloading firmware.bin (%lu B, %u worker(s) busy)", (unsigned)r.axis,
+                          (unsigned long)s_image.len, (unsigned)s_workers.load());
+    bool ok = send_text(fd, header, hlen) && send_all(fd, s_image.data, s_image.len, &progress);
+    bool current = c.end_transfer(progress.generation, ok);
+    if (!ok) {
+        OtaApServer::log_line("OTA AP: axis %u download ended early at %lu/%lu B%s%s", (unsigned)r.axis, (unsigned long)c.bytes_sent.load(),
+                          (unsigned long)s_image.len, s_stop ? " (session stopped)" : "",
+                          current ? "" : " (an older transfer, ignored)");
     }
 }
 
@@ -403,22 +403,12 @@ void disallow_all(void) {
 
 void reset_axis(uint8_t axis) {
     if (axis < 1 || axis > OtaHttp::k_max_axis) return;
-    AxisCounters &c = s_axes[axis - 1];
-    c.json_hits = 0;
-    c.bin_requests = 0;
-    c.bin_aborts = 0;
-    c.bin_complete = false;
-    c.bytes_sent = 0;
+    s_axes[axis - 1].reset();
 }
 
 void observe(uint8_t axis, OtaAp::AxisObservation &obs) {
     if (axis < 1 || axis > OtaHttp::k_max_axis) return;
-    AxisCounters &c = s_axes[axis - 1];
-    obs.json_hits = c.json_hits;
-    obs.bin_requests = c.bin_requests;
-    obs.bin_aborts = c.bin_aborts;
-    obs.bin_complete = c.bin_complete;
-    obs.bytes_sent = c.bytes_sent;
+    OtaAp::observe_counters(s_axes[axis - 1], obs.json_hits, obs.bin_requests, obs.bin_aborts, obs.bin_complete, obs.bytes_sent);
 }
 
 uint32_t last_request_ms(void) {

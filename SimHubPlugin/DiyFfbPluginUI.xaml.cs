@@ -569,6 +569,7 @@ namespace DiyFfb
             }
 
             UpdateOtaSourceUi();
+            InitGatewayOtaBatchUi();
             UpdateOtaInfoReadout("-", "-", "-");
             if (Plugin.Settings.OtaUseLocalSource && !string.IsNullOrWhiteSpace(Plugin.Settings.OtaLocalFfbotaPath))
             {

@@ -676,6 +676,13 @@ message StartOtaUpdate {
   // unconditionally. ESP32OTAPull never reinstalls an equal version, not even
   // with allow_downgrades, so a same-version reinstall needs this.
   bool force = 6;
+  // OTA_TARGET_AXES_FROM_GATEWAY only (Plan 31 phase 4, 0.4.9+): how many axes
+  // the gateway serves at the same time, 1..4 (4 = its HTTP worker limit;
+  // larger values are clamped). 0 = keep the session's value, 1 for a new
+  // session (sequential, what 0.4.8 does; 0.4.8 ignores this field). The
+  // latest non-zero value wins. Consecutive axes are told to fetch ~5 s apart
+  // either way, so they reboot and re-home one after another.
+  uint32 parallel_axes = 7;
 }
 
 message DeviceInfo {
@@ -707,6 +714,7 @@ enum DeviceCapability {
   DEVICE_CAPABILITY_NONE = 0;
   DEVICE_CAPABILITY_SERVES_OTA_AP = 1;  // gateway serves its own image over a SoftAP (Plan 31 phase 1, 0.4.7+)
   DEVICE_CAPABILITY_OTA_SELF_TEST = 2;  // OTA images confirmed by a self-test, real rollback (Plan 31 phase 0)
+  DEVICE_CAPABILITY_OTA_AP_PARALLEL = 4;  // gateway honours StartOtaUpdate.parallel_axes (Plan 31 phase 4, 0.4.9+)
 }
 
 // Plan 31 phase 2: progress of the gateway's OTA access-point session
@@ -718,7 +726,7 @@ enum DeviceCapability {
 enum OtaSessionState {
   OTA_SESSION_STATE_IDLE = 0;      // no session; right after one: it ended (detail = why it stopped)
   OTA_SESSION_STATE_STARTING = 1;  // channel scan, AP + HTTP server + image check coming up
-  OTA_SESSION_STATE_UP = 2;        // AP up, serving the axes in turn
+  OTA_SESSION_STATE_UP = 2;        // AP up, serving the axes (in turn, or up to parallel_axes at once)
   OTA_SESSION_STATE_STOPPING = 3;  // AP down, HTTP workers finishing (detail = why)
 }
 

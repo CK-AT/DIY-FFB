@@ -267,6 +267,8 @@ namespace DiyFfb
         public bool OtaUseLocalSource = false;
         public string OtaLocalFfbotaPath = "";
         public int OtaLocalPort = 8000;
+        // Plan 31 phase 4: axes updated from the gateway at the same time (1..4).
+        public int GatewayOtaBatchSize = DiyFfbPluginUI.GatewayOtaDefaultBatch;
         public bool XPlaneUdpEnabled = true;
         public int XPlaneUdpPort = 27015;
         public Dictionary<string, AircraftFfbProfile> AircraftFfbProfiles = new Dictionary<string, AircraftFfbProfile>();

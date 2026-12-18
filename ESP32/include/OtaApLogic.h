@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <atomic>
+
 // Decisions of the gateway's OTA access-point session (Plan 31 §2.2, §3.3,
 // §3.5): channel pick, credentials, the per-axis state machine and the session
 // timeouts, plus the UART0 debug command parser. Pure logic with an injected
@@ -17,9 +19,12 @@ constexpr uint32_t k_start_timeout_ms = 10000;
 // gives up after its 20 s WiFi timeout, after a ~2-3 s diagnostic scan.
 constexpr uint32_t k_join_timeout_ms = 30000;
 // update_info.json fetched but no firmware.bin request: the axis declined
-// (equal version without force, older without allow_downgrades, other board).
-// It fetches the JSON twice ~100 ms apart and the .bin right after.
-constexpr uint32_t k_declined_timeout_ms = 15000;
+// (equal version without force, older without allow_downgrades, other board),
+// or its next connection failed (see classify_decline). It fetches the JSON
+// twice ~100 ms apart and the .bin right after. Counted from the latest JSON
+// fetch; 25 s covers a >= 0.4.9 axis retrying a failed GET 3 times (1 s apart,
+// up to ~5 s TCP connect timeout each) before it gives up.
+constexpr uint32_t k_declined_timeout_ms = 25000;
 // No bytes accepted by the socket for this long while downloading. The axis
 // aborts on its side after 10 s without data (ESP32OTAPull.h).
 constexpr uint32_t k_stall_timeout_ms = 15000;
@@ -30,6 +35,13 @@ constexpr uint32_t k_confirm_timeout_ms = 60000;
 constexpr uint32_t k_idle_timeout_ms = 60000;
 // Absolute session cap.
 constexpr uint32_t k_hard_cap_ms = 600000;
+// Fix requested by the user (phase 4): an axis that is briefly gone from CAN
+// (a ping gap, still re-homing after its own reboot) is not failed as
+// "offline" at once. When its turn comes it stays queued, without holding a
+// batch slot, and is relayed as soon as it is back; only after this long is it
+// failed as "offline". A failed relay (ISO-TP) is retried within the same bound.
+constexpr uint32_t k_online_wait_ms = 30000;
+constexpr uint32_t k_relay_retry_ms = 500;
 // A DeviceInfo counts as "after the reboot" if the axis' uptime is at most the
 // time since the last byte plus this margin.
 constexpr uint32_t k_fresh_boot_margin_ms = 2000;
@@ -37,6 +49,58 @@ constexpr uint32_t k_fresh_boot_margin_ms = 2000;
 constexpr uint8_t k_max_axes = 8;
 constexpr uint8_t k_default_max_connections = 4;
 constexpr uint8_t k_password_len = 16;
+
+// ---- parallel serving (Plan 31 phase 4) ---------------------------------------
+// At most this many axes at once (StartOtaUpdate.parallel_axes is clamped to
+// it). Every downloading axis holds one HTTP worker for ~20 s; the server runs
+// k_max_parallel + 1 workers (OtaApSession.cpp, k_max_http_workers) so a full
+// batch still leaves one for a retry's JSON fetch or a stale connection.
+constexpr uint8_t k_max_parallel = 4;
+// Between telling consecutive axes to fetch. The download is flash-bound
+// (~17-20 s per axis), so the axes then finish, reboot and re-home ~5 s apart
+// instead of all at once: a whole rig moving and drawing homing current at
+// the same moment is the safety and power concern (§6.1, §6.2). Tunable.
+constexpr uint32_t k_stagger_ms = 5000;
+// AP stations beyond the axes being served: a station from an earlier attempt
+// (a retry) may still be associated when the next axis joins.
+constexpr uint8_t k_station_slack = 2;
+
+// 0 = "not given" (a 0.4.8-era request): the caller keeps its current value.
+inline uint8_t clamp_parallel(uint32_t requested) {
+    if (requested == 0) return 1;
+    return requested > k_max_parallel ? k_max_parallel : (uint8_t)requested;
+}
+
+// SoftAP max stations: room for the most axes a session can serve at once plus
+// slack, and for every queued axis. The batch size may still grow after the AP
+// is up (a later request), so this does not depend on the current batch.
+inline uint8_t ap_max_stations(uint8_t queued) {
+    uint8_t n = k_max_parallel + k_station_slack;
+    if (k_default_max_connections > n) n = k_default_max_connections;
+    if (queued > n) n = queued;
+    return n > k_max_axes ? k_max_axes : n;
+}
+
+// When the session may tell the next queued axis to fetch: a free slot in the
+// batch, and k_stagger_ms since the previous relay. An axis occupies its slot
+// from the relay until it is confirmed or failed, so its reboot and re-homing
+// count too, not just the download.
+struct Batch {
+        uint8_t parallel = 1;
+        bool relayed = false;          // any relay in this session yet
+        uint32_t t_last_relay_ms = 0;
+
+        bool may_start(uint8_t in_flight, uint32_t now) const {
+            if (in_flight >= parallel) return false;
+            return !relayed || (now - t_last_relay_ms) >= k_stagger_ms;
+        }
+        // A relay that reached the axis. Not for an axis that failed before
+        // it (offline / relay failed): nothing moves, so the next one needn't wait.
+        void on_relayed(uint32_t now) {
+            relayed = true;
+            t_last_relay_ms = now;
+        }
+};
 
 inline bool time_reached(uint32_t now, uint32_t deadline) {
     return static_cast<int32_t>(now - deadline) >= 0;
@@ -122,6 +186,72 @@ struct AxisObservation {
         bool info_rolled_back = false;
 };
 
+// Per-axis HTTP counters, written by the server's worker tasks and read by
+// the session (Plan 31 phase 4: robust to overlapping transfers).
+//
+// Two transfers for one axis can overlap: a retry is relayed while the stalled
+// transfer of the previous attempt still holds its worker (up to its 10 s
+// send stall), or the axis restarts a download. Only the most recent transfer
+// counts: every firmware.bin request and every reset bumps `generation`, a
+// transfer remembers the generation it started with, and its completion or
+// abort is recorded *as that generation*. A late end of an older transfer
+// therefore never reads as an abort or completion of the current one. Progress
+// bytes are written only while the transfer is current (a stale write in the
+// microseconds around a new start is overwritten by the next slice).
+struct AxisCounters {
+        std::atomic<uint32_t> generation{0};
+        std::atomic<uint32_t> json_hits{0};
+        std::atomic<uint32_t> bin_requests{0};
+        std::atomic<uint32_t> bytes_sent{0};
+        std::atomic<uint32_t> complete_gen{0};  // generation that sent every byte (0 = none)
+        std::atomic<uint32_t> aborted_gen{0};   // generation that ended early (0 = none)
+
+        // Session: before relaying a (new) request for this axis.
+        void reset() {
+            generation++;
+            json_hits = 0;
+            bin_requests = 0;
+            bytes_sent = 0;
+            complete_gen = 0;
+            aborted_gen = 0;
+        }
+        void json_served() {
+            json_hits++;
+        }
+        // Worker: a firmware.bin GET. Returns the transfer's generation (never 0).
+        uint32_t begin_transfer() {
+            uint32_t g = ++generation;
+            if (g == 0) g = ++generation;  // wrap: 0 means "none"
+            bytes_sent = 0;
+            bin_requests++;
+            return g;
+        }
+        bool is_current(uint32_t g) const {
+            return generation.load() == g;
+        }
+        void progress(uint32_t g, uint32_t bytes) {
+            if (is_current(g)) bytes_sent = bytes;
+        }
+        // Returns false for a stale transfer (its end is ignored).
+        bool end_transfer(uint32_t g, bool complete) {
+            if (!is_current(g)) return false;
+            (complete ? complete_gen : aborted_gen) = g;
+            return true;
+        }
+};
+
+// What the session sees of the current transfer (fills AxisObservation's HTTP part).
+inline void observe_counters(const AxisCounters &c, uint32_t &json_hits, uint32_t &bin_requests, uint32_t &bin_aborts,
+                             bool &bin_complete, uint32_t &bytes_sent) {
+    uint32_t g = c.generation.load();
+    json_hits = c.json_hits.load();
+    bin_requests = c.bin_requests.load();
+    bin_complete = c.complete_gen.load() == g;
+    bin_aborts = (c.aborted_gen.load() == g) ? 1u : 0u;
+    bytes_sent = c.bytes_sent.load();
+    if (g == 0) bin_complete = false;
+}
+
 struct AxisRun {
         uint8_t axis = 0;
         AxisPhase phase = AxisPhase::Queued;
@@ -132,9 +262,58 @@ struct AxisRun {
         uint32_t t_progress_ms = 0;  // last change of bytes_sent
         uint32_t last_bytes = 0;
         uint32_t t_bin_start_ms = 0;
+        uint32_t last_json_hits = 0;  // a new JSON fetch restarts the declined window
         uint32_t t_done_ms = 0;      // last byte sent
+        uint8_t last_quarter = 0;    // 25 % log lines already written
+        // Its turn came but it could not be relayed yet (offline / relay failed).
+        bool waiting = false;
+        bool offline_now = false;    // last check: not online on CAN (-> "waiting_online")
+        uint32_t t_wait_start_ms = 0;
+        bool relay_retry = false;    // a relay failed; retry at k_relay_retry_ms
+        uint32_t t_last_try_ms = 0;  // last relay attempt that failed
         const char *fail_reason = "";
 };
+
+// OtaSessionStatus.detail of a queued axis that waits for CAN.
+constexpr const char *k_detail_waiting_online = "waiting_online";
+
+enum class RelayGate : uint8_t { Ready, Wait, GiveUp };
+
+// Whether a queued axis whose turn it is (or which is already waiting) can be
+// relayed now. Starts the bounded wait the first time it is offline; the
+// clock only restarts with a successful relay (on_request_sent), so an axis
+// that flickers on and off can't wait forever.
+inline RelayGate relay_gate(AxisRun &run, bool online, uint32_t now) {
+    run.offline_now = !online;
+    if (online) {
+        // Back (or never gone). After a failed relay, retry at a gentle pace.
+        if (run.relay_retry && (now - run.t_last_try_ms) < k_relay_retry_ms) return RelayGate::Wait;
+        return RelayGate::Ready;
+    }
+    if (!run.waiting) {
+        run.waiting = true;
+        run.t_wait_start_ms = now;
+    }
+    return (now - run.t_wait_start_ms) >= k_online_wait_ms ? RelayGate::GiveUp : RelayGate::Wait;
+}
+
+// The relay failed: true = keep it queued and retry, false = give up
+// ("relay_failed"), both bounded by k_online_wait_ms from the first trouble.
+inline bool relay_failed_retry(AxisRun &run, uint32_t now) {
+    if (!run.waiting) {
+        run.waiting = true;
+        run.t_wait_start_ms = now;
+    }
+    run.relay_retry = true;
+    run.t_last_try_ms = now;
+    return (now - run.t_wait_start_ms) < k_online_wait_ms;
+}
+
+// Occupies a batch slot: relayed and not finished yet.
+inline bool in_flight(const AxisRun &run) {
+    return run.phase == AxisPhase::RequestSent || run.phase == AxisPhase::Joined || run.phase == AxisPhase::Downloading ||
+           run.phase == AxisPhase::DownloadDone;
+}
 
 inline bool is_finished(AxisPhase phase) {
     return phase == AxisPhase::Confirmed || phase == AxisPhase::Failed;
@@ -152,6 +331,9 @@ inline void fail(AxisRun &run, const char *reason, uint32_t now) {
 
 // Call after relaying the request.
 inline void on_request_sent(AxisRun &run, uint32_t now) {
+    run.waiting = false;
+    run.offline_now = false;
+    run.relay_retry = false;
     run.t_request_ms = now;
     run.last_bytes = 0;
     run.t_progress_ms = now;
@@ -165,6 +347,7 @@ inline bool step(AxisRun &run, const AxisObservation &obs, uint32_t now) {
     switch (run.phase) {
         case AxisPhase::RequestSent:
             if (obs.json_hits > 0) {
+                run.last_json_hits = obs.json_hits;
                 enter(run, AxisPhase::Joined, now);
                 return true;
             }
@@ -174,6 +357,10 @@ inline bool step(AxisRun &run, const AxisObservation &obs, uint32_t now) {
             }
             return false;
         case AxisPhase::Joined:
+            if (obs.json_hits != run.last_json_hits) {
+                run.last_json_hits = obs.json_hits;
+                run.t_phase_ms = now;
+            }
             if (obs.bin_requests > 0) {
                 run.t_bin_start_ms = now;
                 run.t_progress_ms = now;
@@ -234,6 +421,72 @@ inline uint8_t progress_quarter(uint32_t bytes, uint32_t total) {
     if (total == 0) return 0;
     uint64_t q = ((uint64_t)bytes * 4u) / total;
     return (uint8_t)(q > 4 ? 4 : q);
+}
+
+// ---- declined vs. a failed client (phase 4, reported by the user) ----------------
+// "JSON fetched, no firmware.bin" is either the axis deciding not to update
+// (ESP32OTAPull's version/board rule, Plan 31 §4) or its next HTTP connection
+// failing (the JSON is fetched twice, then the .bin; 0.4.x axes have no retry).
+// Only a decision is final, so "declined" is reported only when the axis' last
+// known DeviceInfo explains it; anything else is the retryable "client_failed".
+constexpr const char *k_fail_declined = "declined";
+constexpr const char *k_fail_client = "client_failed";
+
+// Numeric per dot component, like ESP32OTAPull's versionCmp: <0, 0, >0.
+inline int version_cmp(const char *a, const char *b) {
+    while (*a || *b) {
+        long va = 0, vb = 0;
+        while (*a && *a != '.') {
+            if (*a >= '0' && *a <= '9') va = va * 10 + (*a - '0');
+            a++;
+        }
+        while (*b && *b != '.') {
+            if (*b >= '0' && *b <= '9') vb = vb * 10 + (*b - '0');
+            b++;
+        }
+        if (va != vb) return va < vb ? -1 : 1;
+        if (*a == '.') a++;
+        if (*b == '.') b++;
+    }
+    return 0;
+}
+
+// axis_version / axis_board: from the axis' latest DeviceInfo, "" = unknown.
+inline const char *classify_decline(const char *axis_version, const char *axis_board, const char *served_version,
+                                    const char *served_board, bool force, bool allow_downgrades) {
+    if (axis_board && axis_board[0] && strcmp(axis_board, served_board) != 0) return k_fail_declined;  // other board
+    if (!axis_version || !axis_version[0]) return k_fail_client;  // can't explain a decline
+    if (force) return k_fail_client;                                // Version "" always installs
+    int cmp = version_cmp(axis_version, served_version);
+    if (cmp == 0) return k_fail_declined;                           // equal never reinstalls
+    if (cmp > 0 && !allow_downgrades) return k_fail_declined;       // newer, no downgrade
+    return k_fail_client;                                           // should have downloaded
+}
+
+// ---- retry policy (phase 4, reported by the user) --------------------------------
+// The plugin's policy, also run by the gateway itself for console-started
+// sessions: every failure is retried (unknown codes too), up to k_retry_count
+// times, then once more in a final round after every other axis is done, so a
+// transient problem neither blocks the batch nor depends on timing luck.
+// Final at once: an expected decline, a second rollback (the image is bad on
+// that axis), and a session stopped on purpose.
+constexpr uint8_t k_retry_count = 2;
+
+inline bool is_final_failure(const char *reason, uint8_t rollbacks) {
+    if (!reason) return false;
+    if (!strcmp(reason, k_fail_declined)) return true;
+    if (!strcmp(reason, "rolled_back")) return rollbacks >= 2;
+    if (!strcmp(reason, "aborted")) return true;  // session stopped (host / console)
+    return false;
+}
+
+enum class RetryDecision : uint8_t { Retry, FinalRound, Final };
+
+// attempts: relays made for this axis so far (>= 1 after a failure).
+inline RetryDecision retry_decision(const char *reason, uint8_t attempts, uint8_t rollbacks, bool final_round_used) {
+    if (is_final_failure(reason, rollbacks)) return RetryDecision::Final;
+    if (attempts < 1 + k_retry_count) return RetryDecision::Retry;
+    return final_round_used ? RetryDecision::Final : RetryDecision::FinalRound;
 }
 
 // ---- session end (§2.2 end condition) ---------------------------------------
@@ -315,8 +568,47 @@ inline void status_sent(StatusRate &rate, uint32_t bytes, uint32_t now) {
     rate.last_bytes = bytes;
 }
 
+// Phase 4: with several axes downloading, the per-axis rule alone would mean
+// N x 2 records/s. Progress and heartbeat records (not phase changes, which
+// always go out at once) therefore share one budget: at most one every
+// k_status_shared_gap_ms over all axes, i.e. <= 4 Hz (Plan 31 §7.1), and the
+// axis whose last record is oldest goes first, so every axis' bar keeps
+// moving (batch 4: each about once a second; batch 2: every 500 ms).
+constexpr uint32_t k_status_shared_gap_ms = 250;
+
+struct StatusBudget {
+        bool sent = false;
+        uint32_t t_last_ms = 0;
+};
+
+inline bool budget_allows(const StatusBudget &b, uint32_t now) {
+    return !b.sent || (now - b.t_last_ms) >= k_status_shared_gap_ms;
+}
+
+inline void budget_used(StatusBudget &b, uint32_t now) {
+    b.sent = true;
+    b.t_last_ms = now;
+}
+
+// Of the candidates (due by their own StatusRate, not changed), the one whose
+// last record is the oldest; -1 if none. Never-sent first.
+inline int pick_oldest_due(const StatusRate *rates, const bool *due, size_t n, uint32_t now) {
+    int best = -1;
+    uint32_t best_age = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (!due[i]) continue;
+        uint32_t age = rates[i].sent ? now - rates[i].t_last_ms : 0xFFFFFFFFu;
+        if (best < 0 || age > best_age) {
+            best = (int)i;
+            best_age = age;
+        }
+    }
+    return best;
+}
+
 // ---- UART0 debug command (Plan 31 phase 1 trigger) --------------------------
-//   ota-ap <axes|all> [force] [downgrade]   axes: "1", "1,3", "2 4"
+//   ota-ap <axes|all> [force] [downgrade] [batch N]   axes: "1", "1,3", "2 4"
+//                                                      N: 1..4 axes at once (phase 4)
 //   ota-ap stop
 //   ota-ap status
 //   ota-ap key      bench only: print the session's WPA2 key to UART0
@@ -328,6 +620,7 @@ struct ConsoleRequest {
         bool all = false;       // every axis online on CAN
         bool force = false;
         bool downgrade = false;
+        uint8_t batch = 0;      // 0 = not given (session default / current)
 };
 
 inline bool token_eq(const char *tok, size_t len, const char *word) {
@@ -370,6 +663,13 @@ inline ConsoleRequest parse_console(const char *line) {
             req.force = true;
         } else if (token_eq(tok, len, "downgrade")) {
             req.downgrade = true;
+        } else if (token_eq(tok, len, "batch")) {
+            // "batch N": N is a digit like an axis, so it is consumed here.
+            if (!next_token(tok, len) || len != 1 || tok[0] < '1' || tok[0] > ('0' + k_max_parallel)) {
+                req.cmd = ConsoleCmd::Help;
+                return req;
+            }
+            req.batch = (uint8_t)(tok[0] - '0');
         } else if (len == 1 && tok[0] >= '1' && tok[0] <= ('0' + k_max_axes)) {
             req.axis_mask |= (uint8_t)(1u << (tok[0] - '1'));
         } else {
@@ -383,6 +683,7 @@ inline ConsoleRequest parse_console(const char *line) {
     } else {
         req.cmd = ConsoleCmd::Help;
         req.force = req.downgrade = false;
+        req.batch = 0;
     }
     return req;
 }

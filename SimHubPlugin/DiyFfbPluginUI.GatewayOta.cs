@@ -20,6 +20,9 @@ namespace DiyFfb
         // has the SERVES_OTA_AP capability but no status, so the plugin couldn't
         // follow or confirm a session there.
         private const string GatewayOtaMinVersion = "0.4.8";
+        // Phase 4: default axes in flight at once (setting, 1..4). 2 until the
+        // phase-3 rig tests show no gateway brown-out (reset_reason) with more.
+        internal const int GatewayOtaDefaultBatch = 2;
         private static readonly TimeSpan GatewayOtaVersionWait = TimeSpan.FromSeconds(3);
         private static readonly TimeSpan GatewayReconnectWait = TimeSpan.FromSeconds(30);
         private static readonly TimeSpan AxesOnlineWait = TimeSpan.FromSeconds(10);
@@ -27,6 +30,8 @@ namespace DiyFfb
         private readonly ObservableCollection<GatewayOtaAxisEntry> gatewayOtaAxes = new ObservableCollection<GatewayOtaAxisEntry>();
         private GatewayOtaCoordinator gatewayOta;
         private DateTime gatewayOtaStartUtc;
+        private DateTime gatewayBootUtc = DateTime.MinValue;   // now - uptime of the gateway during a run
+        private DateTime gatewayRecoveryAskUtc = DateTime.MinValue;
         private bool gatewayOtaStarting;           // between the button and coordinator.Start (dialogs, waits)
         private Action<string> gatewayOtaExtraLog;  // the USB Flash dialog's log while it drives a run
         private bool householdOtaRunning;
@@ -40,6 +45,15 @@ namespace DiyFfb
         private uint gatewayInfoUptimeS;
         private DateTime gatewayInfoUtc = DateTime.MinValue;
 
+        // The gateway's view of CAN (GatewayState.axes_present, every ~10 ms) and
+        // every axis seen on it in this SimHub session. Fix requested by the
+        // user: a run covers every axis seen, not only those online at the
+        // instant it starts, so one in a short CAN gap isn't skipped.
+        private uint gatewayAxesPresent;
+        private DateTime gatewayStateUtc = DateTime.MinValue;
+        private readonly HashSet<AxisID> axesSeenForOta = new HashSet<AxisID>();
+        private static readonly TimeSpan GatewayStateFresh = TimeSpan.FromSeconds(1);
+
         private GatewayOtaCoordinator GatewayOta
         {
             get
@@ -47,7 +61,7 @@ namespace DiyFfb
                 if (gatewayOta == null)
                 {
                     gatewayOta = new GatewayOtaCoordinator(SendGatewayOtaRequest, SendGatewayOtaStop, SendAxisDeviceInfoRequest,
-                        (text, isError) => LogGatewayOta(text, isError));
+                        (text, isError) => LogGatewayOta(text, isError), IsAxisOnCanForOta);
                     gatewayOta.Changed += () =>
                     {
                         if (TextBlock_GatewayOtaStatus != null) TextBlock_GatewayOtaStatus.Text = gatewayOta.StatusText;
@@ -65,7 +79,9 @@ namespace DiyFfb
 
         // ------------------------------------------------------------ wire
 
-        private void SendGatewayOtaRequest(AxisID axisId, bool allowDowngrades, bool force)
+        // parallel: StartOtaUpdate.parallel_axes, 0 (field not sent) for a gateway
+        // without DeviceCapability.OtaApParallel.
+        private void SendGatewayOtaRequest(AxisID axisId, bool allowDowngrades, bool force, uint parallel)
         {
             if (!GatewayPortOpen) return;
             Plugin.ESPsync_serialPort.WriteMessage(new Message
@@ -76,8 +92,44 @@ namespace DiyFfb
                     TargetAxisId = axisId,
                     AllowDowngrades = allowDowngrades,
                     Force = force,
+                    ParallelAxes = parallel,
                 }
             });
+        }
+
+        // Online as the gateway sees it right now (what its relay depends on).
+        private bool IsAxisOnCanForOta(AxisID axisId)
+        {
+            if (DateTime.UtcNow - gatewayStateUtc > GatewayStateFresh) return false;
+            return (gatewayAxesPresent & (1u << ((int)axisId - 1))) != 0;
+        }
+
+        private int GatewayOtaBatchSetting
+        {
+            get
+            {
+                int n = Plugin?.Settings.GatewayOtaBatchSize ?? GatewayOtaDefaultBatch;
+                return Math.Max(1, Math.Min(GatewayOtaCoordinator.MaxBatchSize, n));
+            }
+        }
+
+        // Called with the other OTA settings when the UI loads.
+        private void InitGatewayOtaBatchUi()
+        {
+            if (ComboBox_GatewayOtaBatch == null) return;
+            if (ComboBox_GatewayOtaBatch.Items.Count == 0)
+            {
+                for (int n = 1; n <= GatewayOtaCoordinator.MaxBatchSize; n++) ComboBox_GatewayOtaBatch.Items.Add(n);
+            }
+            ComboBox_GatewayOtaBatch.SelectedItem = GatewayOtaBatchSetting;
+        }
+
+        private void ComboBox_GatewayOtaBatch_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+        {
+            if (Plugin != null && ComboBox_GatewayOtaBatch?.SelectedItem is int n)
+            {
+                Plugin.Settings.GatewayOtaBatchSize = n;
+            }
         }
 
         // AXIS_UNDEFINED with the new target ends the session (§7.1).
@@ -118,6 +170,7 @@ namespace DiyFfb
             if (info.SourceCase == DeviceInfo.SourceOneofCase.AxisId)
             {
                 axisInfoUtc[info.AxisId] = now;
+                axesSeenForOta.Add(info.AxisId);
                 gatewayOta?.OnDeviceInfo(info.AxisId, info.FwVersion, info.UptimeS, info.RolledBack, now);
             }
             else if (info.SourceCase == DeviceInfo.SourceOneofCase.GatewayId)
@@ -126,12 +179,20 @@ namespace DiyFfb
                 gatewayInfoCapabilities = info.Capabilities;
                 gatewayInfoUptimeS = info.UptimeS;
                 gatewayInfoUtc = now;
-                // A gateway that booted after the run started has lost the
-                // session (brown-out, watchdog, ...). A USB-only reconnect keeps
-                // its uptime but closes the port, which TickGatewayOta catches.
-                if (gatewayOta != null && gatewayOta.IsRunning && TimeSpan.FromSeconds(info.UptimeS) < now - gatewayOtaStartUtc)
+                if (gatewayOta != null && gatewayOta.IsRunning)
                 {
-                    gatewayOta.OnGatewayDisconnected(now, $"The gateway rebooted during the update (reset reason {info.ResetReason}).");
+                    // A gateway that booted since its last DeviceInfo has lost the
+                    // session (brown-out, watchdog, ...): re-queue and continue with
+                    // a new session (phase 4, user request: retry, don't give up).
+                    // A USB-only reconnect keeps its uptime but closes the port,
+                    // which TickGatewayOta catches.
+                    DateTime boot = now - TimeSpan.FromSeconds(info.UptimeS);
+                    if (gatewayBootUtc != DateTime.MinValue && boot - gatewayBootUtc > TimeSpan.FromSeconds(3))
+                    {
+                        gatewayOta.OnGatewayLinkLost(now, $"The gateway rebooted during the update (reset reason {info.ResetReason}).");
+                    }
+                    gatewayBootUtc = boot;
+                    if (gatewayOta.IsWaitingForGateway && GatewayPortOpen) gatewayOta.OnGatewayBack(now, info.FwVersion);
                 }
             }
             RefreshGatewayOtaHint();
@@ -141,9 +202,12 @@ namespace DiyFfb
         // highlighted when versions differ without opening any dialog.
         private void OnGatewayStateForOta(GatewayState state)
         {
+            gatewayAxesPresent = state.AxesPresent;
+            gatewayStateUtc = DateTime.UtcNow;
             for (AxisID axisId = AxisID._1; axisId <= AxisID._8; axisId++)
             {
                 bool present = (state.AxesPresent & (1u << ((int)axisId - 1))) != 0;
+                if (present) axesSeenForOta.Add(axisId);
                 if (!present)
                 {
                     axisInfoRequested.Remove(axisId);
@@ -169,8 +233,15 @@ namespace DiyFfb
             DateTime now = DateTime.UtcNow;
             if (!GatewayPortOpen)
             {
-                gatewayOta.OnGatewayDisconnected(now, null);
-                return;
+                // The plugin's auto-reconnect retries every 2 s; the coordinator
+                // waits GatewayRecoveryWait for it, then aborts as before.
+                gatewayOta.OnGatewayLinkLost(now, "The gateway's USB connection was lost.");
+            }
+            else if (gatewayOta.IsWaitingForGateway && now - gatewayRecoveryAskUtc > TimeSpan.FromSeconds(2))
+            {
+                // Back on USB: its DeviceInfo (version, uptime) resumes the run.
+                gatewayRecoveryAskUtc = now;
+                SendGatewayDeviceInfoRequest();
             }
             gatewayOta.Tick(now);
         }
@@ -273,9 +344,14 @@ namespace DiyFfb
             btn_gateway_ota.IsEnabled = false;
             try
             {
-                // Fresh versions: the gateway is the source of truth, and an axis
-                // may have been updated another way since its last DeviceInfo.
+                // Every axis seen in this SimHub session takes part, also one that
+                // is momentarily off CAN: the coordinator waits for it (fix
+                // requested by the user). Fresh versions only from those online:
+                // the gateway is the source of truth, and an axis may have been
+                // updated another way since its last DeviceInfo.
                 List<AxisID> online = axes.Values.Where(a => a.IsOnline).Select(a => a.ID).ToList();
+                foreach (AxisID axisId in online) axesSeenForOta.Add(axisId);
+                List<AxisID> targets = axesSeenForOta.OrderBy(a => a).ToList();
                 DateTime asked = DateTime.UtcNow;
                 SendGatewayDeviceInfoRequest();
                 foreach (AxisID axisId in online) SendAxisDeviceInfoRequest(axisId);
@@ -298,10 +374,20 @@ namespace DiyFfb
                     ShowGatewayOtaMessage(why, MessageBoxImage.Warning);
                     return false;
                 }
-                if (online.Count == 0)
+                if (targets.Count == 0)
                 {
-                    LogGatewayOta("No axis is online on CAN.", true);
+                    LogGatewayOta("No axis has been seen on CAN.", true);
                     return false;
+                }
+                // Phase 4: several axes at once only with a gateway that honours
+                // StartOtaUpdate.parallel_axes (0.4.9+). A 0.4.8 gateway would queue
+                // the extra requests and serve them one by one, so the plugin's
+                // per-axis timeouts would expire: send it one axis at a time.
+                bool gatewayParallel = (gatewayInfoCapabilities & (uint)DeviceCapability.OtaApParallel) != 0;
+                int batch = gatewayParallel ? GatewayOtaBatchSetting : 1;
+                if (!gatewayParallel && GatewayOtaBatchSetting > 1)
+                {
+                    LogGatewayOta($"The gateway runs v{gatewayInfoVersion}: it updates one axis at a time (several at once needs v0.4.9+).", false);
                 }
 
                 string target = gatewayInfoVersion;
@@ -309,14 +395,21 @@ namespace DiyFfb
                 var lines = new StringBuilder();
                 var entries = new List<GatewayOtaAxisEntry>();
                 int toUpdate = 0;
-                foreach (AxisID axisId in online)
+                int offlineCount = 0;
+                foreach (AxisID axisId in targets)
                 {
                     string from = ota_axis_versions.TryGetValue(axisId, out string v) ? v : "-";
+                    bool offlineNow = !IsAxisOnCanForOta(axisId);
                     bool equal = GatewayOtaCoordinator.VersionsEqual(from, target);
                     bool downgrade = GatewayOtaCoordinator.CompareVersions(from, target) > 0;
                     string note = equal ? (force ? " (reinstall)" : " (up to date, skipped)")
                                 : downgrade ? "  DOWNGRADE"
                                 : from == "-" ? " (version unknown)" : string.Empty;
+                    if (offlineNow && (!equal || force))
+                    {
+                        note += $"  (currently offline; will wait up to {GatewayOtaCoordinator.OfflineGrace.TotalSeconds:0} s)";
+                        offlineCount++;
+                    }
                     lines.AppendLine($"  Axis {(int)axisId}: v{from} -> v{target}{note}");
                     if (!equal || force) toUpdate++;
                     // Saying yes below is the downgrade consent of Plan 31 §4.
@@ -328,10 +421,18 @@ namespace DiyFfb
                     return false;
                 }
 
+                // Phase 4: with a batch, downloads overlap, but the gateway tells
+                // the axes to fetch ~5 s apart, so they still reboot and re-home
+                // one after another (homing current, a whole rig moving at once).
+                string restart = batch > 1
+                    ? $"Up to {batch} axes update at the same time. Their restarts are staggered by about 5 s, " +
+                      "so they stop force feedback, reboot and re-home one after another. "
+                    : "Axes stop force feedback, reboot and re-home one after another. ";
                 string text =
                     $"Update {toUpdate} axis/axes from the gateway to v{target}?\n\n{lines}\n" +
-                    "Axes stop force feedback, reboot and re-home one after another. " +
+                    restart +
                     "Keep hands and feet off the controls.\n\n" +
+                    (offlineCount > 0 ? "Axes that are offline right now are updated when they come back on CAN.\n\n" : string.Empty) +
                     "The plugin sends no force feedback until the update has finished.";
                 if (MessageBox.Show(Window.GetWindow(this), text, "Update axes from gateway",
                         MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
@@ -350,12 +451,13 @@ namespace DiyFfb
                 GatewayOtaCoordinator coordinator = GatewayOta;
                 if (ItemsControl_GatewayOta != null) ItemsControl_GatewayOta.ItemsSource = gatewayOtaAxes;
                 gatewayOtaStartUtc = DateTime.UtcNow;
+                gatewayBootUtc = gatewayInfoUtc - TimeSpan.FromSeconds(gatewayInfoUptimeS);
                 if (Plugin != null) Plugin.SuppressFfbForOta = true;
                 btn_gateway_ota_stop.IsEnabled = true;
                 btn_start_ota.IsEnabled = false;
                 TextBlock_GatewayOtaHint.Text = string.Empty;
                 Border_GatewayOtaHighlight.BorderBrush = Brushes.Transparent;
-                coordinator.Start(entries, target, force, gatewayOtaStartUtc);
+                coordinator.Start(entries, target, force, gatewayOtaStartUtc, batch, gatewayParallel);
                 return true;
             }
             finally
@@ -432,18 +534,47 @@ namespace DiyFfb
                 return;
             }
 
-            Say($"Gateway runs v{gatewayInfoVersion}. Waiting for the axes on CAN...");
-            deadline = DateTime.UtcNow + AxesOnlineWait;
-            while (!axes.Values.Any(a => a.IsOnline) && DateTime.UtcNow < deadline)
+            // Fix requested by the user (seen on hardware: an axis that was back
+            // late was skipped). The axes come back on CAN at different times
+            // after the gateway's reboot: wait for every axis known before the
+            // flash, up to OfflineGrace, judged by GatewayStates from the new
+            // gateway. Axes still missing stay in the run and are waited for
+            // again when their turn comes.
+            List<AxisID> known = axesSeenForOta.OrderBy(a => a).ToList();
+            DateTime reconnected = gatewayInfoUtc;
+            Say(known.Count > 0
+                ? $"Gateway runs v{gatewayInfoVersion}. Waiting for axes {string.Join(", ", known.Select(a => (int)a))} on CAN..."
+                : $"Gateway runs v{gatewayInfoVersion}. Waiting for the axes on CAN...");
+            DateTime waitStart = DateTime.UtcNow;
+            bool Back(AxisID a) => gatewayStateUtc >= reconnected && IsAxisOnCanForOta(a);
+            List<AxisID> missing;
+            while (true)
             {
+                if (known.Count == 0)
+                {
+                    // Nothing seen before the flash (plugin just started): any axis will do.
+                    if (axes.Values.Any(a => a.IsOnline) || DateTime.UtcNow - waitStart >= AxesOnlineWait) break;
+                }
+                else if (GatewayOtaCoordinator.ReadyToStartAfterFlash(known, Back, DateTime.UtcNow - waitStart, out missing))
+                {
+                    if (missing.Count > 0)
+                    {
+                        Say($"Axis/axes {string.Join(", ", missing.Select(a => (int)a))} not back on CAN after " +
+                            $"{GatewayOtaCoordinator.OfflineGrace.TotalSeconds:0} s; starting with the others, they are waited for in the run.");
+                    }
+                    break;
+                }
                 await Task.Delay(200);
             }
-            // The rest of the axes re-register within a few CAN pings.
-            await Task.Delay(TimeSpan.FromSeconds(3));
-            if (!axes.Values.Any(a => a.IsOnline))
+            if (known.Count == 0)
             {
-                Say("No axis came online on CAN.");
-                return;
+                // The rest of the axes re-register within a few CAN pings.
+                await Task.Delay(TimeSpan.FromSeconds(3));
+                if (!axes.Values.Any(a => a.IsOnline))
+                {
+                    Say("No axis came online on CAN.");
+                    return;
+                }
             }
 
             gatewayOtaExtraLog = sink;

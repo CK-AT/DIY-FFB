@@ -915,11 +915,16 @@
                                                     <Label Content="Update axes from gateway" Height="15" Width="250" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial Black" HorizontalAlignment="Left" Margin="70,10,0,0"/>
                                                     <StackPanel Orientation="Horizontal" Margin="70,4,0,0">
                                                         <Border x:Name="Border_GatewayOtaHighlight" BorderThickness="2" CornerRadius="3" BorderBrush="Transparent">
-                                                            <styles:SHButtonPrimary x:Name="btn_gateway_ota" Click="btn_gateway_ota_Click" Width="160" Content="Update axes from gateway" Height="22" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" FontSize="10" MinHeight="20" Margin="0,0,0,0" ToolTip="The gateway opens a short-lived WiFi access point and serves the firmware it runs to each axis, one after another. No household WiFi or internet needed." />
+                                                            <styles:SHButtonPrimary x:Name="btn_gateway_ota" Click="btn_gateway_ota_Click" Width="160" Content="Update axes from gateway" Height="22" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" FontSize="10" MinHeight="20" Margin="0,0,0,0" ToolTip="The gateway opens a short-lived WiFi access point and serves the firmware it runs to the axes (see Axes at once), restarting them one after another. No household WiFi or internet needed." />
                                                         </Border>
                                                         <styles:SHButtonPrimary x:Name="btn_gateway_ota_stop" Click="btn_gateway_ota_stop_Click" Width="60" Content="Stop" Height="22" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" FontSize="10" MinHeight="20" Margin="6,0,0,0" IsEnabled="False" ToolTip="End the gateway's update session (access point down)" />
                                                         <styles:SHToggleButton x:Name="Checkbox_GatewayOtaForce" Content="" IsChecked="False" FontSize="10" Width="35" Height="15" HorizontalAlignment="Left" VerticalAlignment="Center" FontFamily="Arial" ToolTip="Reinstall even if an axis already runs the gateway's version (served without a version, the axis installs unconditionally)" Margin="6,0,0,0" />
                                                         <Label Content="Reinstall same version" Height="20" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" FontSize="10" Margin="4,0,0,0"/>
+                                                    </StackPanel>
+                                                    <!-- Plan 31 phase 4: axes updated at the same time (default 2, 1..4 = the gateway's HTTP worker limit). -->
+                                                    <StackPanel Orientation="Horizontal" Margin="70,4,0,0">
+                                                        <Label Content="Axes at once:" Height="20" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" FontSize="10"/>
+                                                        <ComboBox x:Name="ComboBox_GatewayOtaBatch" SelectionChanged="ComboBox_GatewayOtaBatch_SelectionChanged" Width="45" Height="20" FontSize="10" Margin="6,0,0,0" ToolTip="How many axes download from the gateway at the same time (1-4, needs gateway v0.4.9+; older gateways update one at a time). Their restarts stay staggered by about 5 s, so they reboot and re-home one after another." />
                                                     </StackPanel>
                                                     <TextBlock x:Name="TextBlock_GatewayOtaHint" Text="" Width="440" HorizontalAlignment="Left" Margin="70,2,0,0" FontFamily="Arial" FontSize="10" Foreground="Orange" TextWrapping="Wrap"/>
                                                     <TextBlock x:Name="TextBlock_GatewayOtaStatus" Text="" Width="440" HorizontalAlignment="Left" Margin="70,2,0,0" FontFamily="Arial" FontSize="10" TextWrapping="Wrap"/>
@@ -1023,7 +1028,7 @@
                                     </TabControl>
                                 </Border>
                                 <StackPanel Width="540" Margin="1,3,0,0">
-                                    <Border Height="704" Width="540" Background="#7F4E4E4E" CornerRadius="5,5,5,5">
+                                    <Border Width="540" Background="#7F4E4E4E" CornerRadius="5,5,5,5" Height="540">
                                         <DockPanel HorizontalAlignment="Left" VerticalAlignment="Stretch" Width="540" Margin="6,6,6,6" LastChildFill="True">
                                             <StackPanel DockPanel.Dock="Top" Height="18" Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Center">
                                                 <Label Content="Gateway Log" FontFamily="Arial Black" FontSize="12" Height="15" Width="130" Padding="0,0,0,0" VerticalAlignment="Center" HorizontalAlignment="Left" VerticalContentAlignment="Center" />

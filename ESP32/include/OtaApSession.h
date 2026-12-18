@@ -11,9 +11,14 @@
 // that tells each axis over ISO-TP to fetch it. Polled from CommManagerTask;
 // the decisions are in OtaApLogic.h (natively tested).
 //
-// v1 is sequential: one axis at a time, in request order. A request for an
-// axis queues it (and starts the session if none is running); the next axis is
-// told only after the previous one is confirmed or failed.
+// A request for an axis queues it (and starts the session if none is
+// running). Axes are told to fetch in request order, up to `parallel` at once
+// (phase 4; 1 = the sequential v1, the default), and never two within
+// OtaAp::k_stagger_ms of each other, so the axes reboot and re-home one after
+// another. Each axis has its own state machine, timeouts and HTTP counters; an
+// axis holds its slot until it is confirmed or failed. An axis that is not on
+// CAN when its turn comes waits (bounded, OtaAp::k_online_wait_ms) without a
+// slot and is reported QUEUED + "waiting_online" meanwhile.
 //
 // The gateway never updates itself here: the relayed target is always
 // OTA_TARGET_AXES_ONLY with an explicit axis ID, and the gateway's own STA OTA
@@ -42,7 +47,14 @@ class OtaApSession {
         // otherwise a refusal code (OtaAp::k_refused_*; OtaAp::refusal_text()
         // for the log). Accepted requests, duplicates included, are answered
         // with the axis' status record at the next poll().
-        const char *request_axis(AxisID axis, bool allow_downgrades, bool force, uint8_t gateway_id);
+        // parallel: StartOtaUpdate.parallel_axes (0 = keep the session's value,
+        // 1 for a new session); clamped to OtaAp::k_max_parallel.
+        // console: from the UART0 "ota-ap" command. Only a session that the
+        // console started retries failed axes itself (OtaAp::retry_decision);
+        // the plugin runs the same policy, so any host request turns the
+        // gateway's own retries off for the session (no double retries).
+        const char *request_axis(AxisID axis, bool allow_downgrades, bool force, uint8_t gateway_id, uint32_t parallel = 0,
+                                 bool console = false);
         // Ends the session. why: short code, logged and sent to the host as the
         // session-end detail. When idle, the host still gets an IDLE record
         // ("not_running"), so its stop request is answered too.
@@ -69,8 +81,17 @@ class OtaApSession {
         static const char *state_name(State state);
         void begin_session(uint8_t gateway_id);
         void bring_up_ap(uint8_t channel);
-        void start_next_axis(uint32_t now);
+        void serve_queue(uint32_t now);
+        bool relay_axis(uint8_t k, uint32_t now);
+        void dequeue(uint8_t index);
+        static const char *axis_detail(const OtaAp::AxisRun &run);
+        void step_axis(uint8_t k, uint32_t now, bool log_steps);
         void finish_axis(OtaAp::AxisRun &run, uint32_t now);
+        void requeue(uint8_t k);
+        bool is_active(uint8_t k) const {
+            return (_active_mask & (1u << (k - 1))) != 0;
+        }
+        uint8_t in_flight_count(void) const;
         void abort_all(const char *reason, uint32_t now);
         void log_progress(OtaAp::AxisRun &run, const OtaAp::AxisObservation &obs, uint32_t now);
         void poll_session(uint32_t now);
@@ -98,8 +119,8 @@ class OtaApSession {
         OtaAp::AxisObservation _info[OtaAp::k_max_axes];  // DeviceInfo part only
         uint8_t _queue[OtaAp::k_max_axes] = {};
         uint8_t _queue_len = 0;
-        uint8_t _active_axis = 0;  // 0 = none
-        uint8_t _last_quarter = 0;
+        uint8_t _active_mask = 0;  // bit (k-1): relayed, not finished (holds a batch slot)
+        OtaAp::Batch _batch;
         uint8_t _confirmed = 0;
         uint8_t _failed = 0;
         // Status to the host (phase 2). Masks: bit (k-1), this session only.
@@ -109,7 +130,20 @@ class OtaApSession {
         uint8_t _axis_dirty = 0;      // axis phase changed since its last record
         bool _session_dirty = false;  // session state changed since its last record
         const char *_session_detail = "";  // why it stopped / "not_running"
-        uint32_t _active_bytes = 0;   // bytes_sent of the active axis, last poll
+        uint32_t _bytes[OtaAp::k_max_axes] = {};  // bytes_sent per active axis, last poll
         OtaAp::StatusRate _axis_rate[OtaAp::k_max_axes];
         OtaAp::StatusRate _session_rate;
+        // Progress/heartbeat records of all axes share this (OtaAp::StatusBudget).
+        OtaAp::StatusBudget _progress_budget;
+        // Gateway-side retries (console-started sessions only).
+        bool _console_retries = false;
+        bool _final_round_used = false;
+        bool _aborting = false;            // abort_all running: never requeue
+        uint8_t _final_candidates = 0;     // bit (k-1): failed after its retries, one more pass at the end
+        uint8_t _attempts[OtaAp::k_max_axes] = {};   // relays since its last external request
+        uint8_t _rollbacks[OtaAp::k_max_axes] = {};
+        // Latest DeviceInfo of each axis, kept across sessions: explains (or
+        // not) an axis that fetched the JSON but no firmware (classify_decline).
+        char _axis_version[OtaAp::k_max_axes][33] = {};
+        char _axis_board[OtaAp::k_max_axes][33] = {};
 };

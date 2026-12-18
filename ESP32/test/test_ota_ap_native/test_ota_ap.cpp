@@ -528,6 +528,488 @@ void test_refusal_text(void) {
     for (const char *c : codes) TEST_ASSERT_TRUE(strlen(c) <= 20);
 }
 
+// ---- OtaAp: parallel serving (phase 4) -----------------------------------------
+
+void test_clamp_parallel_and_stations(void) {
+    TEST_ASSERT_EQUAL_UINT8(1, clamp_parallel(0));  // a 0.4.8-era request: sequential
+    TEST_ASSERT_EQUAL_UINT8(1, clamp_parallel(1));
+    TEST_ASSERT_EQUAL_UINT8(2, clamp_parallel(2));
+    TEST_ASSERT_EQUAL_UINT8(4, clamp_parallel(4));
+    TEST_ASSERT_EQUAL_UINT8(4, clamp_parallel(9));  // never past the HTTP worker limit
+    TEST_ASSERT_EQUAL_UINT8(4, clamp_parallel(255));
+    // AP stations: the largest batch + slack, more if more are queued, cap 8.
+    TEST_ASSERT_EQUAL_UINT8(k_max_parallel + k_station_slack, ap_max_stations(0));
+    TEST_ASSERT_EQUAL_UINT8(k_max_parallel + k_station_slack, ap_max_stations(4));
+    TEST_ASSERT_EQUAL_UINT8(7, ap_max_stations(7));
+    TEST_ASSERT_EQUAL_UINT8(k_max_axes, ap_max_stations(12));
+}
+
+void test_batch_slots_and_stagger(void) {
+    Batch b;
+    TEST_ASSERT_EQUAL_UINT8(1, b.parallel);
+    TEST_ASSERT_TRUE(b.may_start(0, 1000));  // first relay of a session: at once
+    b.on_relayed(1000);
+    TEST_ASSERT_FALSE(b.may_start(1, 1000 + k_stagger_ms));  // slot taken
+    b.parallel = 2;
+    TEST_ASSERT_FALSE(b.may_start(1, 1000 + k_stagger_ms - 1));  // stagger
+    TEST_ASSERT_TRUE(b.may_start(1, 1000 + k_stagger_ms));
+    b.on_relayed(1000 + k_stagger_ms);
+    TEST_ASSERT_FALSE(b.may_start(2, 1000 + 10 * k_stagger_ms));
+    TEST_ASSERT_TRUE(b.may_start(1, 1000 + 2 * k_stagger_ms));
+    // millis() wrap
+    Batch w;
+    w.parallel = 4;
+    w.on_relayed(0xFFFFF000u);
+    TEST_ASSERT_FALSE(w.may_start(1, 0xFFFFF000u + k_stagger_ms - 1));
+    TEST_ASSERT_TRUE(w.may_start(1, 0xFFFFF000u + k_stagger_ms));
+}
+
+// Fix requested by the user: a briefly offline axis waits, bounded.
+void test_relay_gate_online_wait(void) {
+    AxisRun run;
+    run.axis = 1;
+    TEST_ASSERT_EQUAL(RelayGate::Ready, relay_gate(run, true, 1000));
+    TEST_ASSERT_FALSE(run.waiting);
+    // Offline when its turn comes: wait, not fail.
+    TEST_ASSERT_EQUAL(RelayGate::Wait, relay_gate(run, false, 2000));
+    TEST_ASSERT_TRUE(run.waiting && run.offline_now);
+    TEST_ASSERT_EQUAL(RelayGate::Wait, relay_gate(run, false, 2000 + k_online_wait_ms - 1));
+    // Back within the bound: relay.
+    TEST_ASSERT_EQUAL(RelayGate::Ready, relay_gate(run, true, 12000));
+    TEST_ASSERT_FALSE(run.offline_now);
+    on_request_sent(run, 12000);
+    TEST_ASSERT_FALSE(run.waiting);
+    // Never back: give up after the bound.
+    AxisRun gone;
+    TEST_ASSERT_EQUAL(RelayGate::Wait, relay_gate(gone, false, 0));
+    TEST_ASSERT_EQUAL(RelayGate::GiveUp, relay_gate(gone, false, k_online_wait_ms));
+    // Flickering doesn't restart the clock (only a relay does).
+    AxisRun flicker;
+    relay_gate(flicker, false, 0);
+    relay_gate(flicker, true, 10000);  // back, but e.g. no slot free
+    TEST_ASSERT_EQUAL(RelayGate::Wait, relay_gate(flicker, false, 20000));
+    TEST_ASSERT_EQUAL(RelayGate::GiveUp, relay_gate(flicker, false, k_online_wait_ms));
+    // Relay failures: retried at k_relay_retry_ms, within the same bound.
+    AxisRun rf;
+    TEST_ASSERT_TRUE(relay_failed_retry(rf, 5000));
+    TEST_ASSERT_EQUAL(RelayGate::Wait, relay_gate(rf, true, 5000 + k_relay_retry_ms - 1));
+    TEST_ASSERT_EQUAL(RelayGate::Ready, relay_gate(rf, true, 5000 + k_relay_retry_ms));
+    TEST_ASSERT_TRUE(relay_failed_retry(rf, 5000 + k_online_wait_ms - 1));
+    TEST_ASSERT_FALSE(relay_failed_retry(rf, 5000 + k_online_wait_ms));
+    // The waiting code fits OtaSessionStatus.detail.
+    TEST_ASSERT_TRUE(strlen(k_detail_waiting_online) <= 20);
+}
+
+namespace {
+// Simulated rig: what an unchanged 0.4.x axis does after the relay (Plan 31
+// §8): joins and fetches the JSON after join_ms, downloads for download_ms,
+// reboots and sends DeviceInfo reboot_ms after the last byte. The session loop
+// mirrors OtaApSession: step every axis in flight, then serve the queue in
+// order through relay_gate + Batch (free slot + stagger).
+struct SimAxis {
+        uint32_t join_ms = 6000;
+        uint32_t download_ms = 18000;
+        uint32_t reboot_ms = 6000;
+        bool never_joins = false;
+        uint32_t offline_from = 0, offline_to = 0;  // off CAN in [from, to)
+        bool relayed = false;
+        uint32_t t_relay = 0;
+        uint32_t t_finished = 0;
+        uint32_t gen = 0;
+        AxisCounters http;
+        AxisRun run;
+        AxisObservation info;
+        bool online(uint32_t now) const {
+            return !(now >= offline_from && now < offline_to);
+        }
+};
+
+struct SimResult {
+        uint32_t total_ms = 0;
+        uint8_t max_in_flight = 0;
+        uint8_t max_downloading = 0;
+        uint32_t min_relay_gap_ms = 0xFFFFFFFFu;
+        uint32_t min_done_gap_ms = 0xFFFFFFFFu;  // between consecutive "last byte" (reboot) times
+        uint8_t confirmed = 0;
+        uint8_t failed = 0;
+        std::vector<uint8_t> relay_order;
+};
+
+SimResult simulate(std::vector<SimAxis> &axes, uint8_t parallel, bool retry_once = false) {
+    SimResult res;
+    Batch batch;
+    batch.parallel = clamp_parallel(parallel);
+    std::vector<uint8_t> queue;
+    for (size_t i = 0; i < axes.size(); i++) {
+        axes[i].run = AxisRun();
+        axes[i].run.axis = (uint8_t)(i + 1);
+        queue.push_back((uint8_t)(i + 1));
+    }
+    uint32_t last_relay = 0, last_done = 0;
+    bool any_relay = false, any_done = false;
+    for (uint32_t now = 0; now < 600000; now += 50) {
+        for (auto &a : axes) {
+            if (!a.relayed || !in_flight(a.run)) continue;
+            uint32_t since = now - a.t_relay;
+            uint8_t k = a.run.axis;
+            // The axis' side (HTTP + CAN), as the server's workers would write it.
+            if (!a.never_joins && since >= a.join_ms && a.http.json_hits.load() == 0) {
+                a.http.json_served();
+                a.http.json_served();
+            }
+            if (!a.never_joins && since >= a.join_ms + 100 && a.http.bin_requests.load() == 0) a.gen = a.http.begin_transfer();
+            if (a.http.bin_requests.load() > 0 && a.http.complete_gen.load() == 0) {
+                uint32_t t = since - a.join_ms - 100;
+                uint64_t bytes = (uint64_t)1285760 * (t > a.download_ms ? a.download_ms : t) / a.download_ms;
+                a.http.progress(a.gen, (uint32_t)bytes);
+                if (t >= a.download_ms) a.http.end_transfer(a.gen, true);
+            }
+            if (a.run.phase == AxisPhase::DownloadDone && now - a.run.t_done_ms >= a.reboot_ms && !a.info.info_seen) {
+                a.info.info_seen = true;
+                a.info.info_rx_ms = now;
+                a.info.info_uptime_s = 1;
+                a.info.info_version_match = true;
+            }
+            AxisObservation obs = a.info;
+            observe_counters(a.http, obs.json_hits, obs.bin_requests, obs.bin_aborts, obs.bin_complete, obs.bytes_sent);
+            while (step(a.run, obs, now)) {
+                if (a.run.phase == AxisPhase::DownloadDone) {
+                    if (any_done && now - last_done < res.min_done_gap_ms) res.min_done_gap_ms = now - last_done;
+                    any_done = true;
+                    last_done = now;
+                }
+            }
+            if (is_finished(a.run.phase)) {
+                a.t_finished = now;
+                if (a.run.phase == AxisPhase::Confirmed) {
+                    res.confirmed++;
+                } else {
+                    res.failed++;
+                    if (retry_once) {  // the plugin's retry: a new request, queued again
+                        retry_once = false;
+                        a.never_joins = false;
+                        a.run = AxisRun();
+                        a.run.axis = k;
+                        queue.push_back(k);
+                    }
+                }
+            }
+        }
+        uint8_t in_flight_n = 0, downloading = 0;
+        for (auto &a : axes) {
+            if (a.relayed && in_flight(a.run)) {
+                in_flight_n++;
+                if (a.run.phase == AxisPhase::Downloading) downloading++;
+            }
+        }
+        // OtaApSession::serve_queue
+        for (size_t i = 0; i < queue.size();) {
+            SimAxis &a = axes[queue[i] - 1];
+            bool turn = batch.may_start(in_flight_n, now);
+            if (!turn && !a.run.waiting) {
+                i++;
+                continue;
+            }
+            RelayGate gate = relay_gate(a.run, a.online(now), now);
+            if (gate == RelayGate::GiveUp) {
+                queue.erase(queue.begin() + i);
+                fail(a.run, "offline", now);
+                a.t_finished = now;
+                res.failed++;
+                continue;
+            }
+            if (gate == RelayGate::Wait || !turn) {
+                i++;
+                continue;
+            }
+            queue.erase(queue.begin() + i);
+            a.http.reset();
+            a.info = AxisObservation();
+            a.relayed = true;
+            a.t_relay = now;
+            on_request_sent(a.run, now);
+            batch.on_relayed(now);
+            if (any_relay && now - last_relay < res.min_relay_gap_ms) res.min_relay_gap_ms = now - last_relay;
+            any_relay = true;
+            last_relay = now;
+            res.relay_order.push_back(a.run.axis);
+            in_flight_n++;
+        }
+        if (in_flight_n > res.max_in_flight) res.max_in_flight = in_flight_n;
+        if (downloading > res.max_downloading) res.max_downloading = downloading;
+        bool all_done = queue.empty();
+        for (auto &a : axes) all_done = all_done && is_finished(a.run.phase);
+        if (all_done) {
+            res.total_ms = now;
+            break;
+        }
+    }
+    return res;
+}
+}  // namespace
+
+// The plan's §8 per-axis model (~30 s from relay to DeviceInfo): 4 axes with
+// batch 1 / 2 / 4. Batch 4 meets the phase-4 exit criterion (<= 60 s) with the
+// stagger; the stagger keeps reboots >= 5 s apart in every case.
+void test_parallel_schedule_timing(void) {
+    const uint8_t batches[3] = {1, 2, 4};
+    uint32_t totals[3];
+    for (int b = 0; b < 3; b++) {
+        std::vector<SimAxis> axes(4);
+        SimResult r = simulate(axes, batches[b]);
+        TEST_ASSERT_EQUAL_UINT8(4, r.confirmed);
+        TEST_ASSERT_EQUAL_UINT8(0, r.failed);
+        TEST_ASSERT_EQUAL_UINT8(batches[b], r.max_in_flight);
+        TEST_ASSERT_TRUE(r.min_relay_gap_ms >= k_stagger_ms);
+        TEST_ASSERT_TRUE(r.min_done_gap_ms >= k_stagger_ms - 100);  // reboots staggered too (equal axes)
+        TEST_ASSERT_EQUAL_UINT8(1, r.relay_order[0]);
+        TEST_ASSERT_EQUAL_UINT8(4, r.relay_order[3]);  // request order
+        totals[b] = r.total_ms;
+        printf("  batch %u: 4 axes in %.1f s, max %u downloading\n", (unsigned)batches[b], totals[b] / 1000.0, (unsigned)r.max_downloading);
+    }
+    TEST_ASSERT_TRUE(totals[0] > 110000 && totals[0] < 130000);  // 4 x ~30 s
+    TEST_ASSERT_TRUE(totals[1] < 75000);
+    TEST_ASSERT_TRUE(totals[2] <= 60000);  // phase-4 exit criterion
+    TEST_ASSERT_TRUE(totals[2] < totals[1] && totals[1] < totals[0]);
+}
+
+// One axis of a batch fails (never joins): only its slot is freed, after its
+// own 30 s join timeout; the others carry on, and a retry (the plugin's new
+// request) is served while the others are still in flight.
+void test_parallel_failure_and_retry(void) {
+    std::vector<SimAxis> axes(4);
+    axes[1].never_joins = true;
+    SimResult r = simulate(axes, 2);
+    TEST_ASSERT_EQUAL_UINT8(3, r.confirmed);
+    TEST_ASSERT_EQUAL_UINT8(1, r.failed);
+    TEST_ASSERT_EQUAL_STRING("no_join", axes[1].run.fail_reason);
+    TEST_ASSERT_TRUE(r.max_in_flight <= 2);
+    TEST_ASSERT_TRUE(r.min_relay_gap_ms >= k_stagger_ms);
+    // Axis 2 failed at 5 s + 30 s; axis 3 had taken axis 1's slot at ~30 s,
+    // so axis 4 starts when axis 2's slot frees at ~35 s.
+    TEST_ASSERT_TRUE(axes[1].t_finished >= 35000 && axes[1].t_finished < 35200);
+    TEST_ASSERT_TRUE(axes[3].t_relay >= axes[1].t_finished && axes[3].t_relay < axes[1].t_finished + 200);
+
+    std::vector<SimAxis> again(4);
+    again[1].never_joins = true;
+    SimResult rr = simulate(again, 2, /*retry_once*/ true);
+    TEST_ASSERT_EQUAL_UINT8(4, rr.confirmed);  // the retry of axis 2 got through
+    TEST_ASSERT_EQUAL_UINT8(1, rr.failed);     // its first attempt
+    TEST_ASSERT_EQUAL_UINT8(5, (uint8_t)rr.relay_order.size());
+    TEST_ASSERT_TRUE(rr.max_in_flight <= 2);
+    TEST_ASSERT_TRUE(rr.min_relay_gap_ms >= k_stagger_ms);
+}
+
+// Fix requested by the user, in the schedule: an axis offline when its turn
+// comes waits without a slot (the others go ahead) and is updated once back;
+// one that never comes back fails "offline" after the bound, others unaffected.
+void test_parallel_offline_axis_waits(void) {
+    // Batch 2, axis 1 off CAN for the first 3 s: axis 2 takes the first
+    // slot, axis 1 the second one at the stagger (5 s), before axis 3.
+    std::vector<SimAxis> axes(4);
+    axes[0].offline_from = 0;
+    axes[0].offline_to = 3000;
+    SimResult r = simulate(axes, 2);
+    TEST_ASSERT_EQUAL_UINT8(4, r.confirmed);
+    TEST_ASSERT_EQUAL_UINT8(0, r.failed);
+    TEST_ASSERT_EQUAL_UINT8(2, r.relay_order[0]);
+    TEST_ASSERT_EQUAL_UINT8(1, r.relay_order[1]);
+    TEST_ASSERT_TRUE(axes[0].t_relay >= k_stagger_ms && axes[0].t_relay < k_stagger_ms + 200);
+    TEST_ASSERT_TRUE(r.min_relay_gap_ms >= k_stagger_ms);
+
+    // Batch 4, axis 1 back after 10 s: it keeps its place in the queue and
+    // takes the 10 s stagger slot, ahead of axis 4.
+    std::vector<SimAxis> late(4);
+    late[0].offline_from = 0;
+    late[0].offline_to = 10000;
+    SimResult l = simulate(late, 4);
+    TEST_ASSERT_EQUAL_UINT8(4, l.confirmed);
+    TEST_ASSERT_EQUAL_UINT8(1, l.relay_order[2]);
+    TEST_ASSERT_EQUAL_UINT8(4, l.relay_order[3]);
+    TEST_ASSERT_TRUE(late[0].t_relay >= 2 * k_stagger_ms && late[0].t_relay < 2 * k_stagger_ms + 200);
+
+    std::vector<SimAxis> gone(4);
+    gone[2].offline_from = 0;
+    gone[2].offline_to = 0xFFFFFFFFu;  // axis 3 never comes back
+    SimResult g = simulate(gone, 2);
+    TEST_ASSERT_EQUAL_UINT8(3, g.confirmed);
+    TEST_ASSERT_EQUAL_UINT8(1, g.failed);
+    TEST_ASSERT_EQUAL_STRING("offline", gone[2].run.fail_reason);
+    TEST_ASSERT_FALSE(gone[2].relayed);
+    TEST_ASSERT_TRUE(gone[2].t_finished - gone[2].run.t_wait_start_ms >= k_online_wait_ms);
+    TEST_ASSERT_TRUE(gone[2].t_finished - gone[2].run.t_wait_start_ms < k_online_wait_ms + 200);
+
+    // A 2 s gap mid-run, before its turn, changes nothing.
+    std::vector<SimAxis> blip(4);
+    blip[3].offline_from = 20000;
+    blip[3].offline_to = 22000;
+    SimResult b = simulate(blip, 2);
+    TEST_ASSERT_EQUAL_UINT8(4, b.confirmed);
+    TEST_ASSERT_EQUAL_UINT8(0, b.failed);
+}
+
+// Phase 1 hazard: a retry relayed while the previous attempt's transfer still
+// holds its worker. Only the most recent transfer counts.
+void test_counters_overlapping_transfers(void) {
+    AxisCounters c;
+    uint32_t json, bins, aborts, bytes;
+    bool complete;
+    c.reset();
+    uint32_t old_gen = c.begin_transfer();
+    c.progress(old_gen, 50000);
+    observe_counters(c, json, bins, aborts, complete, bytes);
+    TEST_ASSERT_EQUAL_UINT32(1, bins);
+    TEST_ASSERT_EQUAL_UINT32(50000, bytes);
+
+    // Retry: the session resets the counters at relay, the axis joins again
+    // and starts a new download, while the old worker is still stalled.
+    c.reset();
+    c.json_served();
+    uint32_t new_gen = c.begin_transfer();
+    TEST_ASSERT_TRUE(new_gen != old_gen);
+    c.progress(new_gen, 1436);
+    c.progress(old_gen, 60000);                          // stale slice: ignored
+    TEST_ASSERT_FALSE(c.end_transfer(old_gen, false));   // stale abort: ignored
+    observe_counters(c, json, bins, aborts, complete, bytes);
+    TEST_ASSERT_EQUAL_UINT32(1, json);
+    TEST_ASSERT_EQUAL_UINT32(1, bins);
+    TEST_ASSERT_EQUAL_UINT32(0, aborts);
+    TEST_ASSERT_FALSE(complete);
+    TEST_ASSERT_EQUAL_UINT32(1436, bytes);
+
+    // The state machine therefore does not fail the new attempt.
+    AxisRun run;
+    run.axis = 1;
+    on_request_sent(run, 0);
+    AxisObservation obs;
+    observe_counters(c, obs.json_hits, obs.bin_requests, obs.bin_aborts, obs.bin_complete, obs.bytes_sent);
+    run_steps(run, obs, 100);
+    TEST_ASSERT_EQUAL(AxisPhase::Downloading, run.phase);
+
+    // A stale *complete* doesn't complete the new one either.
+    TEST_ASSERT_FALSE(c.end_transfer(old_gen, true));
+    observe_counters(c, json, bins, aborts, complete, bytes);
+    TEST_ASSERT_FALSE(complete);
+    TEST_ASSERT_TRUE(c.end_transfer(new_gen, true));
+    observe_counters(c, json, bins, aborts, complete, bytes);
+    TEST_ASSERT_TRUE(complete);
+    TEST_ASSERT_EQUAL_UINT32(0, aborts);
+
+    // The axis restarts its download within one attempt: the first transfer's
+    // late abort is ignored, the second one's counts.
+    c.reset();
+    uint32_t a = c.begin_transfer();
+    uint32_t b = c.begin_transfer();
+    TEST_ASSERT_FALSE(c.end_transfer(a, false));
+    observe_counters(c, json, bins, aborts, complete, bytes);
+    TEST_ASSERT_EQUAL_UINT32(2, bins);
+    TEST_ASSERT_EQUAL_UINT32(0, aborts);
+    TEST_ASSERT_TRUE(c.end_transfer(b, false));
+    observe_counters(c, json, bins, aborts, complete, bytes);
+    TEST_ASSERT_EQUAL_UINT32(1, aborts);
+
+    // A reset (new relay) clears a finished transfer's result.
+    c.reset();
+    observe_counters(c, json, bins, aborts, complete, bytes);
+    TEST_ASSERT_EQUAL_UINT32(0, aborts);
+    TEST_ASSERT_FALSE(complete);
+    TEST_ASSERT_EQUAL_UINT32(0, bins);
+}
+
+// N axes downloading at once share the progress budget: <= 4 records/s
+// overall, and every axis still gets a record about every N x 250 ms.
+void test_status_budget_parallel(void) {
+    for (uint8_t n = 1; n <= k_max_parallel; n++) {
+        StatusRate rates[k_max_axes];
+        StatusBudget budget;
+        uint32_t per_axis[k_max_axes] = {};
+        uint32_t max_gap[k_max_axes] = {};
+        uint32_t total = 0;
+        uint32_t bytes = 0;
+        const uint32_t duration = 20000;
+        for (uint32_t now = 0; now < duration; now += 20) {  // a poll every ~20 ms
+            bytes += 1436;  // every axis' bytes move
+            bool due[k_max_axes] = {};
+            for (uint8_t i = 0; i < n; i++) due[i] = status_due(rates[i], false, true, bytes, now);
+            if (!budget_allows(budget, now)) continue;
+            int i = pick_oldest_due(rates, due, k_max_axes, now);
+            if (i < 0) continue;
+            if (rates[i].sent && now - rates[i].t_last_ms > max_gap[i]) max_gap[i] = now - rates[i].t_last_ms;
+            status_sent(rates[i], bytes, now);
+            budget_used(budget, now);
+            per_axis[i]++;
+            total++;
+        }
+        uint32_t seconds = duration / 1000;
+        TEST_ASSERT_TRUE(total <= seconds * (1000 / k_status_shared_gap_ms) + 1);
+        for (uint8_t i = 0; i < n; i++) {
+            TEST_ASSERT_TRUE(per_axis[i] >= seconds * 3 / 4);  // every bar keeps moving
+            TEST_ASSERT_TRUE(max_gap[i] <= 1100);              // batch 4: about once a second
+        }
+        if (n == 1) TEST_ASSERT_TRUE(total <= seconds * 2 + 1);  // sequential: unchanged 2 Hz
+    }
+}
+
+// ---- OtaAp: declined vs. client failure, retry policy (phase 4, user report) -----
+
+void test_version_cmp(void) {
+    TEST_ASSERT_EQUAL_INT(0, version_cmp("0.4.9", "0.4.9"));
+    TEST_ASSERT_TRUE(version_cmp("0.4.8", "0.4.9") < 0);
+    TEST_ASSERT_TRUE(version_cmp("0.4.10", "0.4.9") > 0);  // numeric, not lexical
+    TEST_ASSERT_TRUE(version_cmp("1.0", "0.9.9") > 0);
+    TEST_ASSERT_EQUAL_INT(0, version_cmp("0.4", "0.4.0"));
+}
+
+void test_classify_decline(void) {
+    const char *b = "CK-AT_A6_V1.0";
+    // Explained -> declined (final).
+    TEST_ASSERT_EQUAL_STRING(k_fail_declined, classify_decline("0.4.9", b, "0.4.9", b, false, false));  // equal
+    TEST_ASSERT_EQUAL_STRING(k_fail_declined, classify_decline("0.4.9", b, "0.4.9", b, false, true));   // equal even with downgrades
+    TEST_ASSERT_EQUAL_STRING(k_fail_declined, classify_decline("0.5.0", b, "0.4.9", b, false, false));  // newer, no downgrade
+    TEST_ASSERT_EQUAL_STRING(k_fail_declined, classify_decline("0.4.5", "OTHER", "0.4.9", b, true, true));  // other board
+    // Unexplained -> client_failed (retryable): the user's case.
+    TEST_ASSERT_EQUAL_STRING(k_fail_client, classify_decline("0.4.5", b, "0.4.9", b, false, false));   // older: should update
+    TEST_ASSERT_EQUAL_STRING(k_fail_client, classify_decline("0.5.0", b, "0.4.9", b, false, true));    // newer, downgrade allowed
+    TEST_ASSERT_EQUAL_STRING(k_fail_client, classify_decline("0.4.9", b, "0.4.9", b, true, false));    // force serves Version ""
+    TEST_ASSERT_EQUAL_STRING(k_fail_client, classify_decline("", "", "0.4.9", b, false, false));       // unknown: prefer retry
+    TEST_ASSERT_EQUAL_STRING(k_fail_client, classify_decline("0.4.5", "", "0.4.9", b, false, false));  // board unknown
+    TEST_ASSERT_TRUE(strlen(k_fail_client) <= 20);
+}
+
+// The declined window restarts with every JSON fetch (a >= 0.4.9 axis retries).
+void test_declined_window_restarts(void) {
+    AxisRun run;
+    run.axis = 1;
+    AxisObservation obs;
+    on_request_sent(run, 0);
+    obs.json_hits = 1;
+    run_steps(run, obs, 1000);
+    TEST_ASSERT_EQUAL(AxisPhase::Joined, run.phase);
+    obs.json_hits = 2;
+    run_steps(run, obs, 1000 + k_declined_timeout_ms - 100);  // retry fetched the JSON again
+    run_steps(run, obs, 1000 + k_declined_timeout_ms + 100);
+    TEST_ASSERT_EQUAL(AxisPhase::Joined, run.phase);
+    run_steps(run, obs, 1000 + 2 * k_declined_timeout_ms - 100);
+    TEST_ASSERT_EQUAL(AxisPhase::Failed, run.phase);
+    TEST_ASSERT_EQUAL_STRING("declined", run.fail_reason);  // the session then classifies it
+}
+
+void test_retry_policy(void) {
+    // Retried twice, then the final round, then final.
+    TEST_ASSERT_EQUAL(RetryDecision::Retry, retry_decision("client_failed", 1, 0, false));
+    TEST_ASSERT_EQUAL(RetryDecision::Retry, retry_decision("no_join", 2, 0, false));
+    TEST_ASSERT_EQUAL(RetryDecision::FinalRound, retry_decision("no_join", 3, 0, false));
+    TEST_ASSERT_EQUAL(RetryDecision::Final, retry_decision("no_join", 4, 0, true));
+    TEST_ASSERT_EQUAL(RetryDecision::Retry, retry_decision("something_new", 1, 0, false));  // unknown codes retry
+    // Final at once.
+    TEST_ASSERT_EQUAL(RetryDecision::Final, retry_decision("declined", 1, 0, false));
+    TEST_ASSERT_EQUAL(RetryDecision::Final, retry_decision("aborted", 1, 0, false));
+    // Rollback: once retried, twice final.
+    TEST_ASSERT_EQUAL(RetryDecision::Retry, retry_decision("rolled_back", 1, 1, false));
+    TEST_ASSERT_EQUAL(RetryDecision::Final, retry_decision("rolled_back", 2, 2, false));
+    TEST_ASSERT_EQUAL_UINT8(2, k_retry_count);
+}
+
 // ---- UART0 console --------------------------------------------------------------
 
 void test_console(void) {
@@ -556,6 +1038,23 @@ void test_console(void) {
     TEST_ASSERT_EQUAL(ConsoleCmd::None, parse_console("hello").cmd);
     TEST_ASSERT_EQUAL(ConsoleCmd::None, parse_console("").cmd);
     TEST_ASSERT_EQUAL(ConsoleCmd::None, parse_console("ota-apx 1").cmd);
+
+    // Phase 4: batch size. Its digit is not an axis.
+    r = parse_console("ota-ap all batch 2");
+    TEST_ASSERT_EQUAL(ConsoleCmd::Start, r.cmd);
+    TEST_ASSERT_TRUE(r.all);
+    TEST_ASSERT_EQUAL_UINT8(2, r.batch);
+    TEST_ASSERT_EQUAL_UINT8(0, r.axis_mask);
+    r = parse_console("ota-ap batch 4 1,2,3,4 force");
+    TEST_ASSERT_EQUAL(ConsoleCmd::Start, r.cmd);
+    TEST_ASSERT_EQUAL_UINT8(4, r.batch);
+    TEST_ASSERT_EQUAL_UINT8(0x0F, r.axis_mask);
+    TEST_ASSERT_TRUE(r.force);
+    TEST_ASSERT_EQUAL_UINT8(0, parse_console("ota-ap 1").batch);
+    TEST_ASSERT_EQUAL(ConsoleCmd::Help, parse_console("ota-ap all batch").cmd);
+    TEST_ASSERT_EQUAL(ConsoleCmd::Help, parse_console("ota-ap all batch 5").cmd);  // > k_max_parallel
+    TEST_ASSERT_EQUAL(ConsoleCmd::Help, parse_console("ota-ap all batch 0").cmd);
+    TEST_ASSERT_EQUAL(ConsoleCmd::Help, parse_console("ota-ap batch 2").cmd);      // no axes
 }
 
 int main(int argc, char **argv) {
@@ -584,6 +1083,18 @@ int main(int argc, char **argv) {
     RUN_TEST(test_status_rate);
     RUN_TEST(test_status_rate_download_budget);
     RUN_TEST(test_refusal_text);
+    RUN_TEST(test_clamp_parallel_and_stations);
+    RUN_TEST(test_batch_slots_and_stagger);
+    RUN_TEST(test_relay_gate_online_wait);
+    RUN_TEST(test_parallel_schedule_timing);
+    RUN_TEST(test_parallel_failure_and_retry);
+    RUN_TEST(test_parallel_offline_axis_waits);
+    RUN_TEST(test_counters_overlapping_transfers);
+    RUN_TEST(test_status_budget_parallel);
+    RUN_TEST(test_version_cmp);
+    RUN_TEST(test_classify_decline);
+    RUN_TEST(test_declined_window_restarts);
+    RUN_TEST(test_retry_policy);
     RUN_TEST(test_console);
     return UNITY_END();
 }

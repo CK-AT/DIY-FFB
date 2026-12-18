@@ -144,6 +144,8 @@ class CommManager {
         void switch_ota_state(CommManager::OtaState new_state) {
             _ota_state = new_state;
             _ti_ota_state = micros();
+            _ota_http_retries = 0;
+            _ota_state_delay_us = k_ota_state_delay_us;
             if (_on_ota_state_change) {
                 _on_ota_state_change(new_state != OtaState::OTA_IDLE);
             }
@@ -194,6 +196,16 @@ class CommManager {
         ESP32OTAPull ota = {};
         OtaState _ota_state = OtaState::OTA_IDLE;
         uint32_t _ti_ota_state;
+        // Plan 31 phase 4 (the user saw an axis fail with "OTA: HTTP failed"):
+        // a GET that fails at connection level (refused / timeout, typically
+        // the first connect right after joining the gateway's AP) is retried
+        // up to k_ota_http_retries times, 1 s apart, before giving up.
+        static constexpr uint32_t k_ota_state_delay_us = 100000;  // before each CHECK / UPDATE attempt
+        static constexpr uint32_t k_ota_http_retry_delay_us = 1000000;
+        static constexpr uint8_t k_ota_http_retries = 3;
+        uint8_t _ota_http_retries = 0;
+        uint32_t _ota_state_delay_us = k_ota_state_delay_us;
+        bool ota_http_retry(const char *what, int code);
         String _ota_url;
         WifiInfo _wifi_info;
         bool _device_info_sent = false;
@@ -216,10 +228,12 @@ class CommManager {
                 uint8_t axis;  // AXIS_UNDEFINED = stop
                 bool allow_downgrades;
                 bool force;
+                uint8_t parallel;  // StartOtaUpdate.parallel_axes, 0 = not given
         };
         QueueHandle_t _ota_ap_requests = nullptr;
         Message _ota_status_msg = Message_init_zero;
         // UART0 debug console line buffer (the "ota-ap" command)
         char _console_line[64] = {};
         uint8_t _console_len = 0;
+        uint8_t _axes_seen_mask = 0;  // gateway: bit idx = axis seen online on CAN since boot ("ota-ap all")
 };

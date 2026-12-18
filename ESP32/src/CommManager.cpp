@@ -177,6 +177,12 @@ void CommManager::periodic_task_func(void) {
     update_ota_state();
     update_ota_self_test();
     if (is_gateway()) {
+        // Axes seen on CAN since boot, for "ota-ap all": an axis in a short
+        // CAN gap at the moment of the command is still included (the
+        // session waits for it, bounded).
+        for (uint8_t idx = 0; idx < MessageTools::MAX_AXES_COUNT; idx++) {
+            if (is_online(MessageTools::axis_id_from_index(idx))) _axes_seen_mask |= (uint8_t)(1u << idx);
+        }
         process_ota_ap_requests();
         _ota_ap.poll();
     }
@@ -199,7 +205,8 @@ const char *CommManager::ota_ap_refusal(void) {
 }
 
 // StartOtaUpdate{target = OTA_TARGET_AXES_FROM_GATEWAY} from the host. A valid
-// target_axis_id queues that axis (sequential v1); AXIS_UNDEFINED ends the
+// target_axis_id queues that axis; parallel_axes (phase 4) sets how many are
+// served at once (0 = unchanged, 1 for a new session); AXIS_UNDEFINED ends the
 // session. wifi_info/info_json_url of the request are ignored: the gateway
 // makes its own credentials and URLs.
 //
@@ -211,6 +218,7 @@ void CommManager::handle_ota_ap_request(const StartOtaUpdate &request) {
     req.axis = (uint8_t)request.target_axis_id;
     req.allow_downgrades = request.allow_downgrades;
     req.force = request.force;
+    req.parallel = request.parallel_axes > 255 ? 255 : (uint8_t)request.parallel_axes;
     if (!_ota_ap_requests || xQueueSend(_ota_ap_requests, &req, 0) != pdTRUE) {
         LogOutput::printf("OTA AP: request for axis %d dropped (mailbox full)", int(req.axis));
     }
@@ -228,7 +236,7 @@ void CommManager::process_ota_ap_requests(void) {
             continue;
         }
         const char *refusal = ota_ap_refusal();
-        if (!refusal) refusal = _ota_ap.request_axis(axis, req.allow_downgrades, req.force, get_gateway_id());
+        if (!refusal) refusal = _ota_ap.request_axis(axis, req.allow_downgrades, req.force, get_gateway_id(), req.parallel);
         if (refusal) {
             LogOutput::printf("OTA AP: request for axis %d refused: %s", int(axis), OtaAp::refusal_text(refusal));
             _ota_ap.report_refusal(axis, refusal);
@@ -260,7 +268,7 @@ void CommManager::handle_console_line(const char *line) {
         case OtaAp::ConsoleCmd::None:
             return;
         case OtaAp::ConsoleCmd::Help:
-            Serial.printf("usage: ota-ap <axes|all> [force] [downgrade] | ota-ap stop | ota-ap status | ota-ap key   (axes: 1..8, e.g. 1,3)\n");
+            Serial.printf("usage: ota-ap <axes|all> [force] [downgrade] [batch 1..4] | ota-ap stop | ota-ap status | ota-ap key   (axes: 1..8, e.g. 1,3)\n");
             return;
         default:
             break;
@@ -289,16 +297,17 @@ void CommManager::handle_console_line(const char *line) {
     uint8_t queued = 0;
     for (uint8_t idx = 0; idx < MessageTools::MAX_AXES_COUNT; idx++) {
         AxisID axis = MessageTools::axis_id_from_index(idx);
-        bool wanted = req.all ? is_online(axis) : (req.axis_mask & (1u << idx)) != 0;
+        bool wanted = ((req.all ? _axes_seen_mask : req.axis_mask) & (1u << idx)) != 0;
+        if (wanted && req.all && !is_online(axis)) Serial.printf("ota-ap: axis %d seen since boot but offline now, the session waits for it\n", int(axis));
         if (!wanted) continue;
-        const char *r = _ota_ap.request_axis(axis, req.downgrade, req.force, get_gateway_id());
+        const char *r = _ota_ap.request_axis(axis, req.downgrade, req.force, get_gateway_id(), req.batch, /*console*/ true);
         if (r) {
             Serial.printf("ota-ap: axis %d refused: %s\n", int(axis), OtaAp::refusal_text(r));
         } else {
             queued++;
         }
     }
-    if (!queued) Serial.printf("ota-ap: nothing queued%s\n", req.all ? " (no axis online on CAN)" : "");
+    if (!queued) Serial.printf("ota-ap: nothing queued%s\n", req.all ? " (no axis seen on CAN since boot)" : "");
 }
 
 // Plan 31 phase 0: decide when an OTA-installed image (PENDING_VERIFY) is good
@@ -499,11 +508,12 @@ void CommManager::update_ota_state() {
             }
             break;
         case OTA_CHECK:
-            if ((micros() - _ti_ota_state) > 100000) {
+            if ((micros() - _ti_ota_state) > _ota_state_delay_us) {
                 ota.OverrideBoard(CONTROL_BOARD);
                 result = ESP32OTAPull::ErrorCode(ota.CheckForOTAUpdate(_ota_url.c_str(), VERSION, ESP32OTAPull::ActionType::DONT_DO_UPDATE));
                 switch (result) {
                     case ESP32OTAPull::ErrorCode::HTTP_FAILED:
+                        if (ota_http_retry("update info GET", int(result))) break;
                         LogOutput::printf("OTA: HTTP failed");
                         switch_ota_state(OTA_ERROR);
                         break;
@@ -531,8 +541,14 @@ void CommManager::update_ota_state() {
             }
             break;
         case OTA_UPDATE:
-            if ((micros() - _ti_ota_state) > 100000) {
+            if ((micros() - _ti_ota_state) > _ota_state_delay_us) {
                 result = ESP32OTAPull::ErrorCode(ota.CheckForOTAUpdate(_ota_url.c_str(), VERSION));
+                // Connection-level failures of the JSON GET (HTTP_FAILED) or of
+                // the firmware GET (DoOTAUpdate returns HTTPClient's negative
+                // code, e.g. -1 refused, -11 read timeout). Nothing was written
+                // yet in either case. WRITE_ERROR / MD5_ERROR (mid-transfer)
+                // are left to the gateway / plugin retry.
+                if ((result == ESP32OTAPull::ErrorCode::HTTP_FAILED || int(result) < 0) && ota_http_retry("update GET", int(result))) break;
                 switch (result) {
                     case ESP32OTAPull::ErrorCode::OTA_UPDATE_FAIL:
                         LogOutput::printf("OTA: Failed to begin update: %s", ota.GetUpdateFailReason());
@@ -561,6 +577,17 @@ void CommManager::update_ota_state() {
         default:
             break;
     }
+}
+
+// Schedules another attempt of the current OTA state (CHECK / UPDATE) in 1 s.
+// False once the retries are used up.
+bool CommManager::ota_http_retry(const char *what, int code) {
+    if (_ota_http_retries >= k_ota_http_retries) return false;
+    _ota_http_retries++;
+    LogOutput::printf("OTA: %s failed (%d), retry %u/%u in 1 s", what, code, (unsigned)_ota_http_retries, (unsigned)k_ota_http_retries);
+    _ti_ota_state = micros();
+    _ota_state_delay_us = k_ota_http_retry_delay_us;
+    return true;
 }
 
 void CommManager::send_gateway_state_message(GatewayID gateway_id, uint8_t online_flags) {
@@ -620,9 +647,12 @@ void CommManager::build_device_info_message(Message &msg) {
     copy_string(msg.payload.device_info.reset_reason, sizeof(msg.payload.device_info.reset_reason), reset_reason_name());
     msg.payload.device_info.uptime_s = (uint32_t)(esp_timer_get_time() / 1000000ULL);
     // SERVES_OTA_AP: the gateway role can run the Plan 31 AP session; axes
-    // run the same image but never serve.
-    msg.payload.device_info.capabilities = DeviceCapability_DEVICE_CAPABILITY_OTA_SELF_TEST |
-                                           (is_gateway() ? DeviceCapability_DEVICE_CAPABILITY_SERVES_OTA_AP : 0);
+    // run the same image but never serve. OTA_AP_PARALLEL (phase 4): it honours
+    // StartOtaUpdate.parallel_axes; the plugin sends one axis at a time to a
+    // gateway without it.
+    msg.payload.device_info.capabilities =
+        DeviceCapability_DEVICE_CAPABILITY_OTA_SELF_TEST |
+        (is_gateway() ? (DeviceCapability_DEVICE_CAPABILITY_SERVES_OTA_AP | DeviceCapability_DEVICE_CAPABILITY_OTA_AP_PARALLEL) : 0);
     msg.payload.device_info.rolled_back = OtaRollback::rolled_back();
 }
 

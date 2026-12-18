@@ -27,7 +27,8 @@ message and pulls over plain HTTP (§4). Only the gateway and the plugin change.
 **Decisions (2026-12-18, user took the recommendations):**
 - new firmware turns servo torque **off** during OTA (§6.1); 0.4.x keeps holding;
 - auto-start after a gateway USB flash **on by default**, gated by the confirmation dialog (§2.1);
-- v1 updates axes **one at a time**; parallel stays optional until phase 3 shows the gateway's supply copes;
+- v1 updated axes **one at a time**. Phase 4 (0.4.9): **default 2 axes in parallel, configurable 1–4** (the HTTP server runs 4 + 1 spare workers), with **staggered starts ~5 s apart** so axes finish, reboot and re-home at different times (homing current, a whole rig moving at once). The default may be raised once the phase-3 rig tests show no gateway brown-out (`reset_reason`) (§7.4);
+- an axis briefly off CAN is **waited for (≤ 30 s), not skipped**: fix requested by the user after a hardware run (§7.4);
 - AP TX power starts at **8.5 dBm**, raised only if the RSSI axes log on join says so;
 - same-version reinstall only via **`force`**;
 - if `reset_reason` shows BROWNOUT, the fix is hardware (supply / bulk capacitance).
@@ -109,7 +110,8 @@ gateway.
 
 ### 2.2 Per-axis sequence, timeouts and end condition
 
-v1 updates **one axis at a time**. It reuses `OtaUpdateCoordinator`'s
+v1 updates **one axis at a time** (phase 4 adds batches of 1–4, default 2,
+§7.4). It reuses `OtaUpdateCoordinator`'s
 sequential loop with retry
 ([OtaUpdateCoordinator.cs:91-153](../../SimHubPlugin/OtaUpdateCoordinator.cs#L91)).
 This keeps the gateway's peak load and the diagnosis simple. Parallel serving
@@ -580,7 +582,7 @@ drops FFB to axes.
 The S3's TX current peaks are about 300+ mA at full power (11b, ~20 dBm). The
 user has seen unexplained whole-board USB drops on the gateway. Mitigations:
 - AP at 8.5 dBm (§3.3);
-- one axis at a time (v1);
+- one axis at a time (v1); phase 4: batch default 2 (1–4), relays staggered ~5 s (§7.4);
 - DeviceInfo's `reset_reason` (0.4.3) tells a BROWNOUT reboot from a USB-only
   reconnect ([CommManager.cpp:162-169](../../ESP32/src/CommManager.cpp#L162)).
 
@@ -820,6 +822,288 @@ older, axes on any 0.4.x, all on CAN, SimHub with this plugin):
 6. Pull the gateway's USB mid-download: the run ends "The gateway's USB
    connection was lost…" and the gateway logs `usb_host_gone` on UART0.
 
+### 7.4 As implemented (firmware 0.4.9 + plugin, phase 4)
+
+Parallel serving, plus a fix the user requested after the first hardware run:
+an axis briefly off CAN must be retried, not skipped.
+
+**Hardware result (2026-12-18, gateway 0.4.8 after a USB flash with the
+follow-up checkbox):** every axis except one updated cleanly from the gateway
+(joined, downloaded, rebooted, "Updated to v0.4.8"). The exception was an axis
+that was briefly gone from CAN right after the gateway's reboot. The old
+follow-up waited for one axis plus 3 s, so it was left out of the run. It is
+the primary case of the offline fix below.
+
+Code:
+- `proto`: `StartOtaUpdate.parallel_axes`, `DEVICE_CAPABILITY_OTA_AP_PARALLEL`;
+- `OtaApLogic.h`: `Batch`, `clamp_parallel`, `ap_max_stations`,
+  `AxisCounters`, `StatusBudget`/`pick_oldest_due`, `relay_gate`, the console
+  `batch N`. All pure, with native tests;
+- `OtaApSession`: an active mask in place of one active axis, `serve_queue`;
+- `OtaApServer`: generation-based counters;
+- `CommManager`: request field, axes seen since boot, capability;
+- plugin: `GatewayOtaCoordinator` (per-axis runs), `DiyFfbPluginUI.GatewayOta.cs`
+  (batch setting, seen axes, dialog, after-flash wait), XAML, settings.
+
+**Proto** (the cleanest change: one request field, since every
+`StartOtaUpdate{AXES_FROM_GATEWAY}` already reaches the session):
+```proto
+message StartOtaUpdate { …; uint32 parallel_axes = 7; }   // .options: int_size:IS_8
+enum DeviceCapability { …; DEVICE_CAPABILITY_OTA_AP_PARALLEL = 4; }
+```
+- `parallel_axes`: 0 = keep the session's value (1 for a new session, the
+  0.4.8 behaviour). The latest non-zero value wins; it is clamped to 1..4.
+- `StartOtaUpdate_size` 264 → 267, `OtaSessionStatus_size` 50 (unchanged),
+  `Message_size` **987, unchanged**.
+- 0.4.8 skips the unknown field (nanopb) and stays sequential.
+
+**Firmware: concurrency.**
+- Up to `parallel` axes are *in flight*. An axis holds its slot from its relay
+  until CONFIRMED or FAILED, so its reboot and re-homing count, not only the
+  download.
+- Each axis runs its own `AxisRun` state machine, timeouts (join 30 s,
+  declined 15 s, stall 15 s, confirm 60 s) and 25 % log lines. A failure frees
+  only that slot.
+- `k_max_parallel = 4`; the HTTP server runs `k_max_http_workers =
+  k_max_parallel + 1` workers, so a full batch still leaves one spare for a
+  retry's JSON fetch or a stale connection (added after review: with exactly 4
+  workers, batch 4 could refuse those).
+
+**Firmware: stagger.**
+- `OtaAp::k_stagger_ms = 5000` (tunable) between consecutive relays, also
+  across a retry.
+- The download is flash-bound (~17–20 s), so the axes finish, reboot and
+  re-home ~5 s apart. The native simulation checks this for equal axes:
+  "last byte" times ≥ 4.9 s apart.
+- An axis that fails before its relay doesn't use the stagger.
+
+**Firmware: per-axis accounting.** This fixes the phase-1 hazard: a retry
+relayed while the old transfer still held its worker could be failed by that
+transfer's late abort. `OtaAp::AxisCounters` keeps a generation per axis:
+- every relay (`reset`) and every `firmware.bin` request bumps it;
+- a transfer records its completion or abort *as its own generation*, and the
+  session reads complete/aborted only for the current generation;
+- progress bytes are written only while the transfer is current.
+
+So only the most recent connection per axis counts. Native test
+`test_counters_overlapping_transfers`: a stale abort, a stale complete, and a
+restart within one attempt.
+
+**Firmware: status records** (`OtaSessionStatus`, one record per axis):
+- Phase changes of every axis go out at once, as before.
+- Progress and heartbeat records of all axes in flight share one budget: at
+  most one every 250 ms (≤ 4 Hz overall, §7.1), the oldest first. With batch 4
+  each axis gets about one a second; with batch 2, one every 500 ms. A single
+  axis keeps its 2 Hz (`test_status_budget_parallel`).
+- The session heartbeat runs only while no axis is in flight.
+
+**Firmware: AP and console.**
+- Max stations = `ap_max_stations(queued)` = max(4 + 2 slack, queued), cap 8.
+  It doesn't depend on the current batch, which a later request may raise.
+- UART0: `ota-ap <axes|all> [force] [downgrade] [batch 1..4]`, e.g.
+  `ota-ap all batch 2`. `ota-ap status` prints "n of N in flight" and one line
+  per active axis.
+
+**Offline axes (fix requested by the user).**
+- *Firmware:*
+  - An axis that is not online on CAN when its turn comes stays queued without
+    a slot, and the axes behind it go ahead. It is relayed once it is back, or
+    failed `offline` after `k_online_wait_ms = 30 s`.
+  - A failed ISO-TP relay is retried every 500 ms within the same bound, then
+    fails as `relay_failed`.
+  - The clock restarts only with a successful relay, so an axis that flickers
+    on and off can't wait forever.
+  - While waiting, its record is `QUEUED` with `detail = "waiting_online"`.
+  - `ota-ap all` uses the axes seen on CAN since boot, not only those online
+    at that instant.
+  - Tests: `test_relay_gate_online_wait`, `test_parallel_offline_axis_waits`.
+- *Plugin:*
+  - `offline` is now retryable.
+  - An axis whose turn comes while it is off CAN (the gateway's
+    `GatewayState.axes_present`, fresh < 1 s) waits up to
+    `GatewayOtaCoordinator.OfflineGrace = 30 s` without a slot. Only then is
+    it reported "Offline: not updated (not back on CAN within 30 s). Run the
+    update again once it is back." The summary counts these separately.
+  - The run's axes are every axis seen in this SimHub session (GatewayState
+    bits and axis DeviceInfo), not only those online at the start.
+  - The confirmation dialog marks them "(currently offline; will wait up to
+    30 s)".
+- *After a USB flash:*
+  - Every axis known before the flash is waited for, up to 30 s
+    (`ReadyToStartAfterFlash`), judged by GatewayStates of the new gateway.
+  - The run starts once all are back, or after 30 s with those present. The
+    late ones stay in the run and get their own 30 s wait when their turn
+    comes.
+
+**Plugin: coordinator.**
+- Per-axis `AxisRun`: attempts, timers, accepted/downloaded, fresh
+  DeviceInfo, and its own transient-refusal re-ask, 10 s gateway-only
+  confirmation and 90 s timeout.
+- Up to the batch in flight. The confirmation rules of §7.3 apply per axis,
+  and a retry uses its own slot. The retry rules are below.
+- The 90 s budget restarts at the gateway's `REQUEST_SENT`, because the gateway
+  may hold a request (stagger, CAN wait).
+- An unexpected session end is recovered, not failed (see "Retry policy").
+- Records of axes not in flight are ignored.
+
+**Retry policy (found by the user on hardware).** An axis failed with "OTA:
+HTTP failed" and was not retried. That line comes only from the axis'
+`OTA_CHECK`: its first `update_info.json` GET failed at TCP level (refused or
+timed out), typically on the first connect right after joining the SoftAP.
+It is sporadic (the other axes worked), and 0.4.x has no retry. A second hole:
+the axis fetches the JSON twice, then the `.bin`. If the second fetch or the
+firmware connect fails, the gateway saw "JSON, no firmware" and reported
+`declined`, which the plugin treated as a version decision and never retried.
+- *Gateway, decline classification* (`OtaAp::classify_decline`, run when the
+  declined window expires):
+  - The gateway keeps every axis' latest DeviceInfo version and board, across
+    sessions.
+  - `declined` (final) only when that explains the decline: another board;
+    the same version without `force`; or the axis is newer and
+    `allow_downgrades` is off.
+  - Everything else is `client_failed` (retryable): the axis is older, `force`
+    was on (served `Version ""` always installs), the version is unknown
+    (prefer the retry), or the axis is newer with downgrades allowed.
+  - The declined window is now 25 s from the *latest* JSON fetch (was 15 s
+    from the first), to cover a ≥ 0.4.9 axis' own retries.
+- *Plugin* (`GatewayOtaCoordinator.Decide`; the firmware's
+  `OtaAp::retry_decision` is the same rule):
+  - Every failure is retried, unknown codes too, `RetryCount = 2` times
+    (3 attempts). Each retry goes through the gateway queue, so the stagger
+    holds.
+  - Then a **final round**: once every other axis is done, each axis still
+    failed gets one more pass. A transient problem never blocks the batch,
+    and timing luck isn't decisive. An offline axis that already waited its
+    30 s also gets this one last look.
+  - Final at once: `declined` (expected, as classified above), a **second**
+    `rolled_back` on the same axis, and a session stopped at the UART console.
+  - `declined` or `client_failed` for an axis whose fresh DeviceInfo already
+    shows the gateway's version counts as up to date. It says "Updated" if an
+    earlier attempt reached `DOWNLOAD_DONE`.
+  - Rows show the attempt ("Retry 1/2: <reason>", then "[retry 1/2] Joining…",
+    "[final round] …"). The log keeps each attempt's reason ("Axis k attempt
+    n/3 failed: …").
+- *Session-loss recovery* (plugin; `MaxSessionRecoveries = 3` per run):
+  - *Session ended under the run* (hard cap, `usb_host_gone` while the USB
+    link stayed up, …): the axes in flight go back to the queue without
+    counting an attempt, and their next request starts a new session. A
+    `stopping` refusal meanwhile is re-asked every 3 s.
+  - *Gateway lost* (USB port closed, or a DeviceInfo shows it rebooted): no
+    requests until it is back. The plugin's auto-reconnect retries every 2 s,
+    and the plugin asks for its DeviceInfo every 2 s while waiting.
+  - *Gateway back* (DeviceInfo on the same version): the run continues with a
+    new session. Axes that were rebooting into the new image are asked for
+    their DeviceInfo first and are not reinstalled.
+  - The run aborts as before, without a stop, if the link stays gone for
+    `GatewayRecoveryWait = 60 s` or the gateway comes back on another version.
+  - A session stopped at the UART console aborts the run (deliberate).
+- *Console-started sessions* (`ota-ap …`): the gateway runs the same policy
+  itself (2 retries, requeued at the end of its queue, then a final round).
+  - No double retries: only a session started at the console retries on the
+    gateway, and any host `StartOtaUpdate` request turns that off for the
+    session (the plugin manages its retries).
+  - No proto change: `Message_size` stays 987.
+- *Axis side, ≥ 0.4.9 axes only* (0.4.x can't change): in `OTA_CHECK` /
+  `OTA_UPDATE`, a connection-level failure of the JSON GET (`HTTP_FAILED`) or
+  of the firmware GET (HTTPClient's negative code) is retried up to 3 times,
+  1 s apart, with a log line per attempt. Nothing is written before either
+  GET, and `ESP32OTAPull` is otherwise unchanged. `WRITE_ERROR`/`MD5_ERROR`
+  mid-transfer are left to the gateway/plugin retry. This also helps the
+  household-WiFi path.
+
+**Plugin: UI.**
+- "Axes at once" combo box (1–4) under "Update axes from gateway",
+  `DiyFfbPluginSettings.GatewayOtaBatchSize`, default 2, saved with the other
+  OTA settings.
+- Confirmation dialog with a batch > 1: "Up to N axes update at the same time.
+  Their restarts are staggered by about 5 s, so they stop force feedback,
+  reboot and re-home one after another."
+- Progress rows update independently.
+
+**Old gateway fallback.**
+- Several axes at once only if the gateway's DeviceInfo has
+  `OTA_AP_PARALLEL` (0.4.9+). A capability bit, not a version compare: the
+  existing `SERVES_OTA_AP` check already pattern-matches on bits, and dev builds
+  share version strings.
+- Without the bit the run is batch 1 with no `parallel_axes` sent. A 0.4.8
+  gateway would queue extra requests and serve them one by one, and the
+  plugin's per-axis 90 s timeouts would expire on the queued ones. The log
+  says so once.
+- 0.4.7 and older are refused as in §7.3.
+
+**Tests:**
+- Native: `test_clamp_parallel_and_stations`, `test_batch_slots_and_stagger`,
+  `test_relay_gate_online_wait`, `test_parallel_schedule_timing`,
+  `test_parallel_failure_and_retry`, `test_parallel_offline_axis_waits`,
+  `test_counters_overlapping_transfers`, `test_status_budget_parallel`, and
+  `batch N` in `test_console`, and for the retry policy `test_version_cmp`,
+  `test_classify_decline`, `test_declined_window_restarts`,
+  `test_retry_policy`. **107/107 pass.** The schedule simulation runs the real
+  `Batch`/`relay_gate`/`step`/`AxisCounters` code.
+- C# scratch harness: all scenarios pass (166 checks). The phase-2 set is
+  updated to the new retry policy, plus:
+  - 4 axes with batch 2 (two in flight, the next on each completion);
+  - one failing mid-batch;
+  - a retry while others are active;
+  - an old gateway falling back to 1;
+  - a late record;
+  - a session end with two in flight;
+  - an axis offline at start that is back after 10 s;
+  - an axis that never comes back (reported after 30 s, others unaffected);
+  - a 2 s drop before its turn, and a 2 s drop exactly at its turn;
+  - a gateway `offline` failure retried;
+  - **after a USB flash: axis 1 back after 2 s, axis 2 after 8 s, axis 3
+    never → start at 30 s, 1 and 2 updated, 3 "offline: not updated"**; all
+    back in time → start at 8 s;
+  - all targets gone → no stop sent (after the final-round look);
+  - retry policy:
+    - an HTTP failure on the first try, then success;
+    - JSON then no firmware → `client_failed` → retried;
+    - `client_failed` after an earlier attempt installed → "Updated";
+    - a genuine `declined` → final, no final round;
+    - `rolled_back` once → retried, twice → final;
+    - every failure → 3 attempts + final round;
+    - a final round that recovers an axis;
+    - a session lost mid-batch (`usb_host_gone`) → resumed;
+    - gateway lost → resumed when it is back; gone for good → aborted after
+      60 s; back on another version → aborted;
+    - an axis that rebooted into the new image while the gateway was lost →
+      not reinstalled;
+    - the policy table.
+
+**Build 0.4.9:**
+- RAM 106,416 B (32.5 %), flash 1,265,257 B (37.9 %).
+- The `.bin` is 1,291,728 B, header walk equal, MD5 `9b2fc17c…` =
+  `update_info.json`.
+
+**Bench procedure for the phase-4 exit criterion** (gateway on 0.4.9, 4 axes
+on any 0.4.x, SimHub with this plugin, the gateway's UART0 on a terminal):
+1. USB-flash the gateway with 0.4.9 and the follow-up checkbox on. The log
+   shows "Waiting for axes 1, 2, 3, 4 on CAN…"; the dialog says "Up to 2 axes…
+   staggered". Answer Yes.
+2. *Default (batch 2):* UART0 shows `batch size 2`, `axis 1 told to fetch …
+   (1 of 2 in flight)`, ~5 s later axis 2, then axes 3 and 4 as slots free.
+   Expect ~65–75 s from the first relay to the last CONFIRMED, and reboots
+   ≥ 5 s apart (the "download done" lines). Two progress bars move at once.
+3. *Batch 4:* "Axes at once" = 4, "Reinstall same version" on, press "Update
+   axes from gateway". Relays at ~0/5/10/15 s; **all 4 CONFIRMED within 60 s
+   of the first relay**. `ota-ap status` mid-run shows "4 of 4 in flight".
+4. After each run, the gateway's DeviceInfo `reset_reason` must not be
+   BROWNOUT and its uptime must exceed the run: no gateway resets. Note the
+   download "KB/s" per axis at batch 4 vs 1 (flash-bound, should hardly drop).
+5. *Offline:* unplug axis 3's CAN, start a run, re-plug after ~10 s. Its row
+   shows "Offline on CAN, waiting…", the others proceed, and axis 3 updates
+   once back. Leave it unplugged: after 30 s "Offline: not updated", the
+   others unaffected.
+6. *Console:* `ota-ap all batch 2 force` with an axis unplugged → "seen since
+   boot but offline now, the session waits for it"; `axis k is not online on
+   CAN, waiting up to 30 s`.
+7. *Retries:* reset one axis mid-download. Its row shows "Retry 1/2: …" and
+   the axis updates on the next attempt; the log keeps the attempt's reason.
+   Pull the gateway's USB for ~10 s mid-run: "Waiting for the gateway…", then
+   the run resumes with a new session. With `ota-ap 1`, resetting the axis
+   mid-download makes the gateway log `axis 1 failed (…), retry 1/2`.
+
 ## 8. Time estimates
 
 Per axis, sequential:
@@ -835,11 +1119,18 @@ Per axis, sequential:
 | **Total per axis** | **~30–35 s** |
 
 - **1 axis: ~35 s** (plus ~3–5 s session start).
-- **4 axes, sequential (v1): ~2–2.5 min.**
-- **4 axes, parallel (phase 4): ~45 s.** Joins and downloads overlap; the
-  aggregate ~300 KB/s is far below what the AP can carry. The cost is 4×
-  concurrent TX load on the gateway (§6.2), so measure before making it the
-  default.
+- **4 axes, batch 1 (sequential, v1): ~2–2.5 min.**
+- **4 axes, batch 2 (phase-4 default): ~65–75 s.** Axes 1/2 start 5 s apart;
+  each next one starts when a slot frees (~30 s per axis).
+- **4 axes, batch 4: ~45–50 s.** Relays at 0/5/10/15 s (the stagger), the last
+  axis is back ~30 s later. Joins and downloads overlap; the aggregate
+  ~300 KB/s is far below what the AP can carry. The cost is up to 4×
+  concurrent TX load on the gateway (§6.2), hence default 2 until measured.
+- Native simulation with the per-axis model above (6 s join, 18 s download,
+  6 s reboot, `test_parallel_schedule_timing`): batch 1 120.4 s, batch 2
+  65.2 s, batch 4 45.1 s; reboots ≥ 5 s apart in every case.
+- An axis that is off CAN when its turn comes adds up to 30 s for itself
+  only; the others go ahead (§7.4).
 - Flash timing of the actual chip is a data-sheet estimate; phase 1 measures it.
 
 ## 9. Testing and phasing
@@ -872,10 +1163,10 @@ logs the scan and RSSI ([CommManager.cpp:260, 291](../../ESP32/src/CommManager.c
 | Phase | Scope | Exit criterion |
 |---|---|---|
 | **0** | Self-test + valid-marking + `rolled_back` (§5, §5.1) — **done in 0.4.6, compile + native tests only; hardware test deferred** | A panicking test build installed by OTA rolls back; a good build is `VALID` after ~10 s; USB-flashed builds unaffected |
-| **1** | Gateway: image verify/MD5/mmap, SoftAP (channel pick, TX power, random creds), own HTTP server, `AXES_FROM_GATEWAY` handling + relay, session timeouts. Debug serial command to trigger (§3.6) — **done in 0.4.7, compile + native tests only; hardware test deferred** | One unchanged 0.4.5 axis updates from the gateway on the bench; MD5/length check; download time measured |
-| **2** | Proto (§7.1) + plugin: coordinator mode, `OtaSessionStatus` progress, source choice, USB Flash dialog checkbox, confirmation dialog (§7.3) — **done in 0.4.8, build + native tests only; hardware test deferred** | From SimHub: USB-flash the gateway → all axes updated one by one → every DeviceInfo equals the gateway's; an old gateway is reported within 3 s |
+| **1** | Gateway: image verify/MD5/mmap, SoftAP (channel pick, TX power, random creds), own HTTP server, `AXES_FROM_GATEWAY` handling + relay, session timeouts. Debug serial command to trigger (§3.6) — **done in 0.4.7, compile + native tests only. Basic path confirmed on hardware 2026-12-18: axes updated from the gateway after a USB flash; one briefly-offline axis was skipped → fixed in phase 4. Hardware test still deferred for: fault injection, rollback, download time measurement** | One unchanged 0.4.5 axis updates from the gateway on the bench; MD5/length check; download time measured |
+| **2** | Proto (§7.1) + plugin: coordinator mode, `OtaSessionStatus` progress, source choice, USB Flash dialog checkbox, confirmation dialog (§7.3) — **done in 0.4.8, build + native tests only. Basic path confirmed on hardware 2026-12-18: axes updated from the gateway after a USB flash; one briefly-offline axis was skipped → fixed in phase 4. Hardware test still deferred for: fault injection, rollback, download time measurement** | From SimHub: USB-flash the gateway → all axes updated one by one → every DeviceInfo equals the gateway's; an old gateway is reported within 3 s |
 | **3** | Rig validation + fault injection table | All rows pass; RSSI at the rig logged; no gateway brown-out (reset_reason) across 10 full runs |
-| **4** (opt.) | Parallel serving (≤ max connections), concurrent requests | 4 axes in ≤ 60 s without gateway resets |
+| **4** | Parallel serving (≤ max connections), concurrent requests; plus the user's offline-axis fix (§7.4) — **done in 0.4.9, build + native tests only; hardware test deferred** | 4 axes in ≤ 60 s without gateway resets |
 | **5** | Docs (`ESP32/ARCHITECTURE.md`), UI makes "From gateway" the default | — |
 
 ## 10. Fallback: CAN transport (condensed)
@@ -907,8 +1198,17 @@ first draft of this plan, in short:
 
 - ~~Servo during OTA~~: decided, torque off in new firmware (§6.1).
 - ~~Auto-start after a gateway USB flash~~: decided, on, gated by the dialog.
-- **Sequential (v1) vs parallel by default**: v1 sequential (decided);
-  revisit parallel after phase 3 measures gateway brown-outs.
+- **Batch size**: phase 4 defaults to 2 (decided), configurable 1–4;
+  raise the default only after phase 3 measures no gateway brown-outs at 4.
+- ~~HTTP workers at batch 4~~: resolved, 5 workers (4 + 1 spare), so a full
+  batch no longer refuses a retry's JSON fetch or a stale connection.
+- **Retry policy** (user report, §7.4): every failure is retried twice plus
+  a final round. Only an expected `declined` and a second `rolled_back` are
+  final. The gateway's decline classification depends on the axis' last
+  DeviceInfo; one it never saw is treated as `client_failed` (bounded by the
+  retries). A gateway that is lost is waited for (60 s, ≤ 3 recoveries per
+  run). An axis that rolls back once is retried, so a bad image is installed
+  twice on it before the run gives up.
 - **AP TX power 8.5 dBm** is a guess for 1–2 m with antennas. Phase 3 logs
   axis RSSI. Raise it only if joins fail.
 - **Gateway brown-outs** (the unexplained USB drops) could surface as session
