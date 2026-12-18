@@ -41,6 +41,22 @@ namespace DiyFfb
         DiyFfbPluginUI ui;
 
         public bool sendAbsSignal = false;
+
+        // Plan 31 phase 2 (§6.1): while the gateway updates the axes from its
+        // access point, no FFBAction goes out. Axes stop FFB and reboot one
+        // after another; the gateway also drops FFB to them during a session,
+        // this keeps the USB link quiet and the intent explicit. Set by the UI
+        // (GatewayOtaCoordinator run), read from the data-update thread.
+        public volatile bool SuppressFfbForOta;
+
+        private void WriteFfbMessage(Message msg)
+        {
+            if (SuppressFfbForOta)
+            {
+                return;
+            }
+            ESPsync_serialPort.WriteMessage(msg);
+        }
         public byte rpm_last_value = 0 ;
         public double g_force_last_value = 128;
         public byte Road_impact_last = 0;
@@ -423,7 +439,7 @@ namespace DiyFfb
                             tmp.FfbAction.AutomotivePedal.TriggerAbs = true;
                             if (ESPsync_serialPort.IsOpen)
                             {
-                                ESPsync_serialPort.WriteMessage(tmp);
+                                WriteFfbMessage(tmp);
                             }
                         }
                         break;
@@ -877,7 +893,7 @@ namespace DiyFfb
 
                 if (ESPsync_serialPort.IsOpen)
                 {
-                    ESPsync_serialPort.WriteMessage(tmp);
+                    WriteFfbMessage(tmp);
                 }
             }
             if (clear_action)
@@ -895,7 +911,7 @@ namespace DiyFfb
                     {
                         if (ESPsync_serialPort.IsOpen)
                         {
-                            ESPsync_serialPort.WriteMessage(tmp);
+                            WriteFfbMessage(tmp);
                             //ESPsync_serialPort.DiscardInBuffer();
                             //ESPsync_serialPort.Write(newBuffer, 0, newBuffer.Length);
                             System.Threading.Thread.Sleep(10);
@@ -2133,7 +2149,7 @@ namespace DiyFfb
                     }
                 }
             };
-            ESPsync_serialPort.WriteMessage(msg);
+            WriteFfbMessage(msg);
         }
 
         private void SendGraphFfbForFunction(FunctionID functionId)

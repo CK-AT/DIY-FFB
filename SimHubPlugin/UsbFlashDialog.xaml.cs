@@ -24,13 +24,20 @@ namespace DiyFfb
         private FirmwarePackage localPackage;
         private int lastProgress = -1;
         private string recoveryHintShownFor;
+        // Plan 31 §2.1: (flashed version, flash start time, log) -> wait for the
+        // gateway, confirm, update the axes from it. Null hides the option.
+        private readonly Func<string, DateTime, Action<string>, Task> updateAxesFromGateway;
 
         /// <param name="reportedBoard">Board name the connected devices report, to preselect; may be null.</param>
-        public UsbFlashDialog(DiyFfbPlugin plugin, string infoUrl, string reportedBoard, string localPath)
+        /// <param name="updateAxesFromGateway">Runs after a successful gateway flash when
+        /// "Then update the axes from the gateway" is ticked; may be null.</param>
+        public UsbFlashDialog(DiyFfbPlugin plugin, string infoUrl, string reportedBoard, string localPath,
+                              Func<string, DateTime, Action<string>, Task> updateAxesFromGateway = null)
         {
             this.plugin = plugin;
             this.infoUrl = infoUrl;
             this.reportedBoard = reportedBoard;
+            this.updateAxesFromGateway = updateAxesFromGateway;
             InitializeComponent();
 
             RefreshDevices();
@@ -93,6 +100,17 @@ namespace DiyFfb
             {
                 RefreshDevices();
             }
+        }
+
+        // Only a gateway serves the axes; for any other target the option is hidden.
+        private void ComboBox_Device_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (CheckBox_ThenAxes == null)
+            {
+                return;  // during InitializeComponent
+            }
+            bool gateway = (ComboBox_Device.SelectedItem as UsbPort)?.Role == UsbPortRole.Gateway;
+            CheckBox_ThenAxes.Visibility = gateway && updateAxesFromGateway != null ? Visibility.Visible : Visibility.Collapsed;
         }
 
         // ----------------------------------------------------------- firmware
@@ -213,6 +231,14 @@ namespace DiyFfb
                 return;
             }
 
+            // Decided before flashing: the port's role is gone once it re-enumerates.
+            bool thenAxes = port.Role == UsbPortRole.Gateway && updateAxesFromGateway != null
+                            && CheckBox_ThenAxes.IsChecked == true;
+            bool flashed = false;
+            // Any gateway DeviceInfo after this instant comes from the new image:
+            // the plugin's port is released for the whole flash.
+            DateTime flashStartUtc = DateTime.UtcNow;
+
             SetBusy(true);
             TextBox_Log.Clear();
             FirmwarePackage package = null;
@@ -222,6 +248,7 @@ namespace DiyFfb
                 package = useLocal ? localPackage : await Task.Run(() => DownloadPublished(published));
                 await Task.Run(() => Flash(port, package, eraseNvs));
                 Log("Done.");
+                flashed = true;
             }
             catch (EspRomConnectionException ex) when (package != null && IsAppPort(port)
                 && (recovery = FindRecoveryPort(UsbDeviceScanner.GetPorts(forceRefresh: true))) != null)
@@ -236,6 +263,7 @@ namespace DiyFfb
                     {
                         await Task.Run(() => Flash(recovery, package, eraseNvs));
                         Log("Done.");
+                        flashed = true;
                     }
                     catch (Exception ex2)
                     {
@@ -251,6 +279,18 @@ namespace DiyFfb
             {
                 SetBusy(false);
                 RefreshDevices();
+            }
+
+            if (flashed && thenAxes)
+            {
+                try
+                {
+                    await updateAxesFromGateway(package.Version, flashStartUtc, Log);
+                }
+                catch (Exception ex)
+                {
+                    Log($"Updating the axes failed: {ex.Message}");
+                }
             }
         }
 
@@ -333,6 +373,7 @@ namespace DiyFfb
             btn_browse.IsEnabled = !value;
             Radio_Update.IsEnabled = !value;
             Radio_FactoryReset.IsEnabled = !value;
+            CheckBox_ThenAxes.IsEnabled = !value;
             btn_flash.IsEnabled = !value;
             btn_close.IsEnabled = !value;
             if (value)

@@ -1649,13 +1649,20 @@ namespace DiyFfb
                 return;
             }
 
-            usbFlashDialog = new UsbFlashDialog(Plugin, GetOtaInfoUrl(), reportedBoard, Plugin?.Settings.OtaLocalFfbotaPath);
+            usbFlashDialog = new UsbFlashDialog(Plugin, GetOtaInfoUrl(), reportedBoard, Plugin?.Settings.OtaLocalFfbotaPath,
+                                                UpdateAxesAfterGatewayFlashAsync);
             usbFlashDialog.Closed += (s, args) => usbFlashDialog = null;
             usbFlashDialog.Show();
         }
 
         private void btn_start_ota_Click(object sender, RoutedEventArgs e)
         {
+            if (gatewayOta != null && gatewayOta.IsRunning)
+            {
+                // The gateway refuses household OTA during an AP session anyway.
+                LogOta("The axes are being updated from the gateway; wait for it to finish.");
+                return;
+            }
             if (Plugin == null || Plugin.ESPsync_serialPort == null || !Plugin.ESPsync_serialPort.IsOpen)
             {
                 LogOta("Connect the gateway before starting OTA.");
@@ -1697,6 +1704,11 @@ namespace DiyFfb
             if (Plugin == null || Plugin.ESPsync_serialPort == null || !Plugin.ESPsync_serialPort.IsOpen)
             {
                 SetDebugOutput("Connect the gateway before starting OTA.", UiLogLevel.Warning);
+                return;
+            }
+            if ((gatewayOta != null && gatewayOta.IsRunning) || gatewayOtaStarting)
+            {
+                LogOta("The axes are being updated from the gateway; wait for it to finish.");
                 return;
             }
 
@@ -1804,6 +1816,7 @@ namespace DiyFfb
                 },
                 message => LogOta(message));
 
+            householdOtaRunning = true;
             try
             {
                 await coordinator.RunAsync(
@@ -1816,6 +1829,10 @@ namespace DiyFfb
             catch (OperationCanceledException)
             {
                 LogOta("OTA update cancelled.");
+            }
+            finally
+            {
+                householdOtaRunning = false;
             }
         }
 
@@ -1946,6 +1963,7 @@ namespace DiyFfb
             {
                 ota_gateway_versions[info.GatewayId] = string.IsNullOrWhiteSpace(info.FwVersion) ? "-" : info.FwVersion;
             }
+            OnGatewayOtaDeviceInfo(info);  // Plan 31 phase 2: confirmation + button highlight
         }
 
         private bool TryLoadOtaInfoFromUrl(string url, out string board, out string version, out string md5, out string expectedVersion, out string error)
@@ -2618,8 +2636,10 @@ namespace DiyFfb
             if (gatewayState != null)
             {
                 ApplyGatewayStateToUi(gatewayState);
+                OnGatewayStateForOta(gatewayState);
             }
 
+            TickGatewayOta();
             FlushPendingUiLogs();
         }
 
@@ -2639,6 +2659,9 @@ namespace DiyFfb
                     break;
                 case Message.PayloadOneofCase.DeviceInfo:
                     UpdateOtaDeviceInfo(msg.DeviceInfo);
+                    break;
+                case Message.PayloadOneofCase.OtaSessionStatus:
+                    OnOtaSessionStatus(msg.OtaSessionStatus);
                     break;
                 case Message.PayloadOneofCase.ActiveFunction:
                     RegisterAxisChannel(msg.ActiveFunction.AxisId, port);

@@ -469,6 +469,65 @@ void test_session_stop(void) {
     TEST_ASSERT_EQUAL(StopReason::None, should_stop(s));
 }
 
+// ---- OtaAp: status rate (phase 2) -----------------------------------------------
+
+void test_status_rate(void) {
+    StatusRate r;
+    // Never sent: due at once, even unchanged.
+    TEST_ASSERT_TRUE(status_due(r, false, false, 0, 1000));
+    status_sent(r, 0, 1000);
+    TEST_ASSERT_FALSE(status_due(r, false, false, 0, 1001));
+    // A change always goes out at once.
+    TEST_ASSERT_TRUE(status_due(r, true, false, 0, 1001));
+    // Downloading: bytes moved, but only every k_status_progress_ms.
+    TEST_ASSERT_FALSE(status_due(r, false, true, 5000, 1000 + k_status_progress_ms - 1));
+    TEST_ASSERT_TRUE(status_due(r, false, true, 5000, 1000 + k_status_progress_ms));
+    status_sent(r, 5000, 1500);
+    // No byte moved (stall): only the heartbeat.
+    TEST_ASSERT_FALSE(status_due(r, false, true, 5000, 1500 + k_status_progress_ms));
+    TEST_ASSERT_FALSE(status_due(r, false, true, 5000, 1500 + k_status_heartbeat_ms - 1));
+    TEST_ASSERT_TRUE(status_due(r, false, true, 5000, 1500 + k_status_heartbeat_ms));
+    // Not downloading: heartbeat only, bytes ignored.
+    TEST_ASSERT_FALSE(status_due(r, false, false, 9999, 1500 + k_status_progress_ms));
+    // millis() wrap
+    StatusRate w;
+    status_sent(w, 0, 0xFFFFFF00u);
+    TEST_ASSERT_FALSE(status_due(w, false, false, 0, 0xFFFFFF00u + 100));
+    TEST_ASSERT_TRUE(status_due(w, false, false, 0, 0xFFFFFF00u + k_status_heartbeat_ms));
+}
+
+// A full 1.29 MB download at ~70 KB/s sends ~2 records/s, never a flood.
+void test_status_rate_download_budget(void) {
+    StatusRate r;
+    uint32_t sent = 0;
+    uint32_t bytes = 0;
+    const uint32_t total = 1285760;
+    uint32_t now = 0;
+    for (; bytes < total; now += 20) {  // a worker slice every ~20 ms
+        bytes += 1436;
+        if (bytes > total) bytes = total;
+        if (status_due(r, false, true, bytes, now)) {
+            status_sent(r, bytes, now);
+            sent++;
+        }
+    }
+    uint32_t seconds = now / 1000 + 1;
+    TEST_ASSERT_TRUE(sent <= seconds * 2 + 1);
+    TEST_ASSERT_TRUE(sent >= seconds);  // and still a live progress bar
+}
+
+void test_refusal_text(void) {
+    TEST_ASSERT_EQUAL_STRING("gateway's own WiFi OTA is running", refusal_text(k_refused_sta_ota));
+    TEST_ASSERT_EQUAL_STRING("previous session still stopping", refusal_text(k_refused_stopping));
+    TEST_ASSERT_EQUAL_STRING("odd", refusal_text("odd"));
+    TEST_ASSERT_EQUAL_STRING("", refusal_text(nullptr));
+    // Every code fits OtaSessionStatus.detail (max_length 20).
+    const char *codes[] = {k_refused_sta_ota, k_refused_unconfirmed, k_refused_stopping, k_refused_invalid_axis,
+                           k_refused_queue_full, "download_aborted", "usb_host_gone", "relay_failed", "not_running",
+                           "host_request"};
+    for (const char *c : codes) TEST_ASSERT_TRUE(strlen(c) <= 20);
+}
+
 // ---- UART0 console --------------------------------------------------------------
 
 void test_console(void) {
@@ -522,6 +581,9 @@ int main(int argc, char **argv) {
     RUN_TEST(test_axis_confirm_failures);
     RUN_TEST(test_progress_quarter);
     RUN_TEST(test_session_stop);
+    RUN_TEST(test_status_rate);
+    RUN_TEST(test_status_rate_download_budget);
+    RUN_TEST(test_refusal_text);
     RUN_TEST(test_console);
     return UNITY_END();
 }

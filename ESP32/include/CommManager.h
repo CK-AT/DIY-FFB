@@ -137,6 +137,7 @@ class CommManager {
         void update_ota_self_test();
         // Plan 31 phase 1: gateway serves its own image to the axes over a SoftAP.
         void handle_ota_ap_request(const StartOtaUpdate &request);
+        void process_ota_ap_requests(void);
         const char *ota_ap_refusal(void);
         void poll_console(void);
         void handle_console_line(const char *line);
@@ -209,6 +210,15 @@ class CommManager {
         bool _self_test_stuck_logged = false;
         // OTA access-point session (gateway only), see OtaApSession.h
         OtaApSession _ota_ap;
+        // Host requests for the session, SerialManagerTask -> CommManagerTask
+        // (Plan 31 phase 2: the session and its status records live on one task).
+        struct OtaApHostRequest {
+                uint8_t axis;  // AXIS_UNDEFINED = stop
+                bool allow_downgrades;
+                bool force;
+        };
+        QueueHandle_t _ota_ap_requests = nullptr;
+        Message _ota_status_msg = Message_init_zero;
         // UART0 debug console line buffer (the "ota-ap" command)
         char _console_line[64] = {};
         uint8_t _console_len = 0;

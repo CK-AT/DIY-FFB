@@ -29,7 +29,7 @@
 
             <TextBlock Grid.Row="0" Text="Device" FontFamily="Arial Black" FontSize="10" VerticalAlignment="Center"/>
             <ComboBox Grid.Row="0" Grid.Column="1" Grid.ColumnSpan="2" x:Name="ComboBox_Device" Height="22" Margin="0,2,0,2"
-                      DropDownOpened="ComboBox_Device_DropDownOpened"
+                      DropDownOpened="ComboBox_Device_DropDownOpened" SelectionChanged="ComboBox_Device_SelectionChanged"
                       ToolTip="A running DIY-FFB device, the ESP32-S3 bootloader port, or a USB-UART bridge (e.g. the CH343)"/>
 
             <TextBlock Grid.Row="1" Text="Firmware" FontFamily="Arial Black" FontSize="10" VerticalAlignment="Center"/>
@@ -56,6 +56,10 @@
             <StackPanel Grid.Column="1" Orientation="Vertical">
                 <RadioButton x:Name="Radio_Update" Content="Update (keep stored configuration)" IsChecked="True" Foreground="White" Margin="0,4,0,2"/>
                 <RadioButton x:Name="Radio_FactoryReset" Content="Factory reset (erase stored configuration)" Foreground="White" Margin="0,2,0,2"/>
+                <!-- Plan 31 §2.1: gateway only. After the flash, the gateway serves its new image to the axes. -->
+                <CheckBox x:Name="CheckBox_ThenAxes" Content="Then update the axes from the gateway" IsChecked="True" Foreground="White"
+                          Margin="0,6,0,2" Visibility="Collapsed"
+                          ToolTip="After the gateway is back with the new firmware, it serves the same image to every axis over its own WiFi access point (asks for confirmation first)."/>
             </StackPanel>
         </Grid>
 

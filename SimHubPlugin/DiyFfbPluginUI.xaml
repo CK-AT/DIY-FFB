@@ -911,6 +911,47 @@
                                                     <StackPanel Orientation="Horizontal" Margin="70,4,0,0">
                                                         <styles:SHButtonPrimary x:Name="btn_usb_flash" Click="btn_usb_flash_Click" Width="160" Content="USB Flash..." Height="22" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" FontSize="10" MinHeight="20" ToolTip="Flash a board over USB (no WiFi needed; also recovers a board that won't boot)" />
                                                     </StackPanel>
+                                                    <!-- Plan 31 phase 2: the gateway serves its own image to the axes over a short-lived access point. -->
+                                                    <Label Content="Update axes from gateway" Height="15" Width="250" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial Black" HorizontalAlignment="Left" Margin="70,10,0,0"/>
+                                                    <StackPanel Orientation="Horizontal" Margin="70,4,0,0">
+                                                        <Border x:Name="Border_GatewayOtaHighlight" BorderThickness="2" CornerRadius="3" BorderBrush="Transparent">
+                                                            <styles:SHButtonPrimary x:Name="btn_gateway_ota" Click="btn_gateway_ota_Click" Width="160" Content="Update axes from gateway" Height="22" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" FontSize="10" MinHeight="20" Margin="0,0,0,0" ToolTip="The gateway opens a short-lived WiFi access point and serves the firmware it runs to each axis, one after another. No household WiFi or internet needed." />
+                                                        </Border>
+                                                        <styles:SHButtonPrimary x:Name="btn_gateway_ota_stop" Click="btn_gateway_ota_stop_Click" Width="60" Content="Stop" Height="22" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" FontSize="10" MinHeight="20" Margin="6,0,0,0" IsEnabled="False" ToolTip="End the gateway's update session (access point down)" />
+                                                        <styles:SHToggleButton x:Name="Checkbox_GatewayOtaForce" Content="" IsChecked="False" FontSize="10" Width="35" Height="15" HorizontalAlignment="Left" VerticalAlignment="Center" FontFamily="Arial" ToolTip="Reinstall even if an axis already runs the gateway's version (served without a version, the axis installs unconditionally)" Margin="6,0,0,0" />
+                                                        <Label Content="Reinstall same version" Height="20" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" FontSize="10" Margin="4,0,0,0"/>
+                                                    </StackPanel>
+                                                    <TextBlock x:Name="TextBlock_GatewayOtaHint" Text="" Width="440" HorizontalAlignment="Left" Margin="70,2,0,0" FontFamily="Arial" FontSize="10" Foreground="Orange" TextWrapping="Wrap"/>
+                                                    <TextBlock x:Name="TextBlock_GatewayOtaStatus" Text="" Width="440" HorizontalAlignment="Left" Margin="70,2,0,0" FontFamily="Arial" FontSize="10" TextWrapping="Wrap"/>
+                                                    <ItemsControl x:Name="ItemsControl_GatewayOta" Width="440" HorizontalAlignment="Left" Margin="70,2,0,6">
+                                                        <ItemsControl.ItemTemplate>
+                                                            <DataTemplate>
+                                                                <Grid Margin="0,1,0,1">
+                                                                    <Grid.ColumnDefinitions>
+                                                                        <ColumnDefinition Width="50"/>
+                                                                        <ColumnDefinition Width="45"/>
+                                                                        <ColumnDefinition Width="110"/>
+                                                                        <ColumnDefinition Width="*"/>
+                                                                    </Grid.ColumnDefinitions>
+                                                                    <TextBlock Grid.Column="0" Text="{Binding Name}" FontFamily="Arial" FontSize="10" VerticalAlignment="Center"/>
+                                                                    <TextBlock Grid.Column="1" Text="{Binding FromVersion}" FontFamily="Arial" FontSize="10" VerticalAlignment="Center" ToolTip="Version before the update"/>
+                                                                    <ProgressBar Grid.Column="2" Value="{Binding Progress, Mode=OneWay}" Minimum="0" Maximum="100" Height="8" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                                                    <TextBlock Grid.Column="3" Text="{Binding PhaseText}" FontFamily="Arial" FontSize="10" VerticalAlignment="Center" TextWrapping="Wrap">
+                                                                        <TextBlock.Style>
+                                                                            <Style TargetType="TextBlock">
+                                                                                <Setter Property="Foreground" Value="White"/>
+                                                                                <Style.Triggers>
+                                                                                    <DataTrigger Binding="{Binding IsFailed}" Value="True">
+                                                                                        <Setter Property="Foreground" Value="#FFFF6A6A"/>
+                                                                                    </DataTrigger>
+                                                                                </Style.Triggers>
+                                                                            </Style>
+                                                                        </TextBlock.Style>
+                                                                    </TextBlock>
+                                                                </Grid>
+                                                            </DataTemplate>
+                                                        </ItemsControl.ItemTemplate>
+                                                    </ItemsControl>
                                                 </StackPanel>
                                             </Border>
                                         </TabItem>

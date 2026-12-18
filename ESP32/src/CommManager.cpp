@@ -176,7 +176,10 @@ void CommManager::periodic_task_func(void) {
     update_joystick_state();
     update_ota_state();
     update_ota_self_test();
-    if (is_gateway()) _ota_ap.poll();
+    if (is_gateway()) {
+        process_ota_ap_requests();
+        _ota_ap.poll();
+    }
     poll_console();
     pump_log(5);
 }
@@ -185,13 +188,13 @@ void CommManager::periodic_task_func(void) {
 const char *CommManager::ota_ap_refusal(void) {
     // The radio can't be a STA on the household channel and an AP on ours at
     // the same time without constraining the channel; the two never overlap.
-    if (_ota_state != OTA_IDLE) return "gateway's own WiFi OTA is running";
+    if (_ota_state != OTA_IDLE) return OtaAp::k_refused_sta_ota;
     // Decision: an unconfirmed image (installed by OTA, self-test pending) is
     // not served. If it is broken it would be pushed to every axis before the
     // gateway proved it, and its own rollback would then leave the gateway and
     // the axes on different versions. USB-flashed images are never pending
     // (no otadata entry), so this only delays an OTA'd gateway by <= 10-120 s.
-    if (OtaRollback::pending_verify()) return "gateway image not confirmed yet (self-test pending), retry in a few seconds";
+    if (OtaRollback::pending_verify()) return OtaAp::k_refused_unconfirmed;
     return nullptr;
 }
 
@@ -199,15 +202,38 @@ const char *CommManager::ota_ap_refusal(void) {
 // target_axis_id queues that axis (sequential v1); AXIS_UNDEFINED ends the
 // session. wifi_info/info_json_url of the request are ignored: the gateway
 // makes its own credentials and URLs.
+//
+// Runs on SerialManagerTask. The session (queue, state, status records) is
+// owned by CommManagerTask, which polls it, so the request only goes into a
+// small mailbox here; process_ota_ap_requests() handles it within ~1 ms.
 void CommManager::handle_ota_ap_request(const StartOtaUpdate &request) {
-    AxisID axis = request.target_axis_id;
-    if (!MessageTools::check_axis_id(axis)) {
-        _ota_ap.stop("host request");
-        return;
+    OtaApHostRequest req;
+    req.axis = (uint8_t)request.target_axis_id;
+    req.allow_downgrades = request.allow_downgrades;
+    req.force = request.force;
+    if (!_ota_ap_requests || xQueueSend(_ota_ap_requests, &req, 0) != pdTRUE) {
+        LogOutput::printf("OTA AP: request for axis %d dropped (mailbox full)", int(req.axis));
     }
-    const char *refusal = ota_ap_refusal();
-    if (!refusal) refusal = _ota_ap.request_axis(axis, request.allow_downgrades, request.force, get_gateway_id());
-    if (refusal) LogOutput::printf("OTA AP: request for axis %d refused: %s", int(axis), refusal);
+}
+
+// CommManagerTask. Every request is answered with at least one OtaSessionStatus
+// record (accepted -> the axis' record, refused -> REFUSED, stop -> the
+// session's), which the plugin's old-gateway detection relies on.
+void CommManager::process_ota_ap_requests(void) {
+    OtaApHostRequest req;
+    while (_ota_ap_requests && xQueueReceive(_ota_ap_requests, &req, 0) == pdTRUE) {
+        AxisID axis = AxisID(req.axis);
+        if (!MessageTools::check_axis_id(axis)) {
+            _ota_ap.stop("host_request");
+            continue;
+        }
+        const char *refusal = ota_ap_refusal();
+        if (!refusal) refusal = _ota_ap.request_axis(axis, req.allow_downgrades, req.force, get_gateway_id());
+        if (refusal) {
+            LogOutput::printf("OTA AP: request for axis %d refused: %s", int(axis), OtaAp::refusal_text(refusal));
+            _ota_ap.report_refusal(axis, refusal);
+        }
+    }
 }
 
 // Phase-1 debug trigger on UART0 (CH343, 115200 8N1; the USB CDC port carries
@@ -257,7 +283,7 @@ void CommManager::handle_console_line(const char *line) {
     }
     const char *refusal = ota_ap_refusal();
     if (refusal) {
-        Serial.printf("ota-ap: refused: %s\n", refusal);
+        Serial.printf("ota-ap: refused: %s\n", OtaAp::refusal_text(refusal));
         return;
     }
     uint8_t queued = 0;
@@ -267,7 +293,7 @@ void CommManager::handle_console_line(const char *line) {
         if (!wanted) continue;
         const char *r = _ota_ap.request_axis(axis, req.downgrade, req.force, get_gateway_id());
         if (r) {
-            Serial.printf("ota-ap: axis %d refused: %s\n", int(axis), r);
+            Serial.printf("ota-ap: axis %d refused: %s\n", int(axis), OtaAp::refusal_text(r));
         } else {
             queued++;
         }
@@ -642,7 +668,15 @@ void CommManager::setup(Stream *serial, CANConfig &can_config, ConfigManager *co
     ota_ap_hooks.axis_online = [this](AxisID axis_id) { return is_gateway() && active_downlink_channel->is_online(axis_id); };
     ota_ap_hooks.host_connected = []() { return (bool)DiyUsb::cdc(); };
     ota_ap_hooks.arm_quiet_window = [this]() { _axis_ota_quiet_until = micros() + k_axis_ota_quiet_window_us; };
+    // A member Message, not one on the stack: the hook runs inside poll(),
+    // whose callers may already hold a Message (~1 KB) of their own.
+    ota_ap_hooks.send_status = [this](const OtaSessionStatus &status) {
+        _ota_status_msg.which_payload = Message_ota_session_status_tag;
+        _ota_status_msg.payload.ota_session_status = status;
+        send_message_to_host(_ota_status_msg);
+    };
     _ota_ap.setup(ota_ap_hooks);
+    _ota_ap_requests = xQueueCreate(8, sizeof(OtaApHostRequest));
     setup_serial(serial);
     xTaskCreatePinnedToCore(this->periodic_task, "CommManagerTask", 8000, this, 1, nullptr, 0);
 }

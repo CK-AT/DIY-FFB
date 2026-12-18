@@ -283,6 +283,10 @@
       <DependentUpon>LoadSelectionDialog.xaml</DependentUpon>
     </Compile>
     <Compile Include="OtaUpdateCoordinator.cs" />
+    <Compile Include="GatewayOtaCoordinator.cs" />
+    <Compile Include="DiyFfbPluginUI.GatewayOta.cs">
+      <DependentUpon>DiyFfbPluginUI.xaml</DependentUpon>
+    </Compile>
     <Compile Include="OtaSelectionDialog.xaml.cs">
       <DependentUpon>OtaSelectionDialog.xaml</DependentUpon>
     </Compile>

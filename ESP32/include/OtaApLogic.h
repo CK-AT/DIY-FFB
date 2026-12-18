@@ -268,6 +268,53 @@ inline StopReason should_stop(const SessionObservation &s) {
     return StopReason::None;
 }
 
+// ---- status to the host (Plan 31 phase 2, OtaSessionStatus) -----------------
+// Refusal / failure / stop reasons travel as these short codes in
+// OtaSessionStatus.detail (max 20 chars); the plugin turns them into plain
+// words. The log keeps the readable text below.
+constexpr const char *k_refused_sta_ota = "sta_ota_busy";
+constexpr const char *k_refused_unconfirmed = "image_unconfirmed";
+constexpr const char *k_refused_stopping = "stopping";
+constexpr const char *k_refused_invalid_axis = "invalid_axis";
+constexpr const char *k_refused_queue_full = "queue_full";
+
+inline const char *refusal_text(const char *code) {
+    if (!code) return "";
+    if (!strcmp(code, k_refused_sta_ota)) return "gateway's own WiFi OTA is running";
+    if (!strcmp(code, k_refused_unconfirmed)) return "gateway image not confirmed yet (self-test pending), retry in a few seconds";
+    if (!strcmp(code, k_refused_stopping)) return "previous session still stopping";
+    if (!strcmp(code, k_refused_invalid_axis)) return "invalid axis";
+    if (!strcmp(code, k_refused_queue_full)) return "queue full";
+    return code;
+}
+
+// Send rate of one status stream (one per axis, one for the session): on
+// every change at once; while downloading at most every k_status_progress_ms
+// and only if bytes moved; otherwise a heartbeat every k_status_heartbeat_ms
+// while the session runs. 1436 B slices at ~70 KB/s would otherwise mean ~50
+// records/s; 2 Hz is plenty for a progress bar and keeps the USB link free.
+constexpr uint32_t k_status_progress_ms = 500;
+constexpr uint32_t k_status_heartbeat_ms = 2000;
+
+struct StatusRate {
+        bool sent = false;
+        uint32_t t_last_ms = 0;
+        uint32_t last_bytes = 0;
+};
+
+inline bool status_due(const StatusRate &rate, bool changed, bool downloading, uint32_t bytes, uint32_t now) {
+    if (changed || !rate.sent) return true;
+    uint32_t since = now - rate.t_last_ms;
+    if (downloading && bytes != rate.last_bytes && since >= k_status_progress_ms) return true;
+    return since >= k_status_heartbeat_ms;
+}
+
+inline void status_sent(StatusRate &rate, uint32_t bytes, uint32_t now) {
+    rate.sent = true;
+    rate.t_last_ms = now;
+    rate.last_bytes = bytes;
+}
+
 // ---- UART0 debug command (Plan 31 phase 1 trigger) --------------------------
 //   ota-ap <axes|all> [force] [downgrade]   axes: "1", "1,3", "2 4"
 //   ota-ap stop

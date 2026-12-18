@@ -709,6 +709,45 @@ enum DeviceCapability {
   DEVICE_CAPABILITY_OTA_SELF_TEST = 2;  // OTA images confirmed by a self-test, real rollback (Plan 31 phase 0)
 }
 
+// Plan 31 phase 2: progress of the gateway's OTA access-point session
+// (gateway -> host). Sent on every change of the session state or an axis'
+// phase, at most every 500 ms while an axis downloads, and as a 2 s heartbeat
+// while a session runs. Every StartOtaUpdate{OTA_TARGET_AXES_FROM_GATEWAY}
+// gets at least one record back (accepted, refused, or "not running" for a
+// stop), so a host that sees none within ~3 s talks to an older gateway.
+enum OtaSessionState {
+  OTA_SESSION_STATE_IDLE = 0;      // no session; right after one: it ended (detail = why it stopped)
+  OTA_SESSION_STATE_STARTING = 1;  // channel scan, AP + HTTP server + image check coming up
+  OTA_SESSION_STATE_UP = 2;        // AP up, serving the axes in turn
+  OTA_SESSION_STATE_STOPPING = 3;  // AP down, HTTP workers finishing (detail = why)
+}
+
+enum OtaAxisPhase {
+  OTA_AXIS_PHASE_NONE = 0;           // session-level record (axis_id = AXIS_UNDEFINED)
+  OTA_AXIS_PHASE_QUEUED = 1;         // accepted, waiting for its turn / the AP
+  OTA_AXIS_PHASE_REQUEST_SENT = 2;   // told over CAN to join the AP and fetch
+  OTA_AXIS_PHASE_JOINED = 3;         // fetched update_info.json
+  OTA_AXIS_PHASE_DOWNLOADING = 4;    // firmware.bin transfer running (bytes_sent / bytes_total)
+  OTA_AXIS_PHASE_DOWNLOAD_DONE = 5;  // every byte sent; waiting for the reboot + DeviceInfo
+  OTA_AXIS_PHASE_CONFIRMED = 6;      // DeviceInfo after the reboot shows the gateway's version
+  OTA_AXIS_PHASE_FAILED = 7;         // detail = reason (no_join, declined, stalled, ...)
+  OTA_AXIS_PHASE_REFUSED = 8;        // the request was not accepted; detail = why
+}
+
+message OtaSessionStatus {
+  OtaSessionState state = 1;
+  AxisID axis_id = 2;          // the axis phase/bytes describe; AXIS_UNDEFINED = session-level record
+  OtaAxisPhase phase = 3;
+  uint32 bytes_sent = 4;       // of the current firmware.bin transfer
+  uint32 bytes_total = 5;      // image length served (0 until the image is prepared)
+  string detail = 6;           // short code: failure/refusal/stop reason, "" otherwise
+  // This session's axes so far, bit (k-1) for axis k. The session-end record
+  // (state IDLE/STOPPING, AXIS_UNDEFINED) thus carries the result.
+  uint32 queued_axes = 7;
+  uint32 confirmed_axes = 8;
+  uint32 failed_axes = 9;
+}
+
 message DeviceInfoRequest {
   oneof target {
     AxisID axis_id = 1;
@@ -740,6 +779,7 @@ message Message {
     DeviceInfoRequest device_info_request = 12;
     StaticBalanceResult static_balance_result = 13;
     DdsFundamentals dds_fundamentals = 14;
+    OtaSessionStatus ota_session_status = 15;
   }
 }
 

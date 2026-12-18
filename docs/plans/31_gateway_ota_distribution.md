@@ -664,6 +664,162 @@ message OtaSessionStatus {                              // gateway → plugin, �
     without USB access.
   - SSID/password settings are only needed for the household path.
 
+### 7.3 As implemented (firmware 0.4.8 + plugin, phase 2)
+
+Code:
+- `proto/diy_ffb_protocol.proto`: `OtaSessionStatus` (`Message` field 15),
+  enums `OtaSessionState`, `OtaAxisPhase`;
+- firmware: `OtaApSession` (records, rate, refusals), `OtaApLogic.h` (rate rule,
+  refusal codes; pure, native tests), `CommManager` (request mailbox, status hook);
+- plugin: `GatewayOtaCoordinator.cs` (pure, clock passed in),
+  `DiyFfbPluginUI.GatewayOta.cs` (OTA tab, start/confirm, after-flash flow),
+  `UsbFlashDialog` (checkbox), `DiyFfbPlugin.WriteFfbMessage` (FFB gate).
+
+**Proto** (deviation from §7.1: session state and axis phase are separate
+enums instead of one mixed `OtaSessionPhase`, so one record says both):
+```proto
+enum OtaSessionState { IDLE = 0; STARTING = 1; UP = 2; STOPPING = 3; }      // OTA_SESSION_STATE_*
+enum OtaAxisPhase { NONE = 0; QUEUED = 1; REQUEST_SENT = 2; JOINED = 3; DOWNLOADING = 4;
+                    DOWNLOAD_DONE = 5; CONFIRMED = 6; FAILED = 7; REFUSED = 8; }  // OTA_AXIS_PHASE_*
+message OtaSessionStatus {
+  OtaSessionState state = 1;
+  AxisID axis_id = 2;          // AXIS_UNDEFINED = session-level record
+  OtaAxisPhase phase = 3;
+  uint32 bytes_sent = 4;  uint32 bytes_total = 5;
+  string detail = 6;           // max_length 20: failure / refusal / stop code
+  uint32 queued_axes = 7; uint32 confirmed_axes = 8; uint32 failed_axes = 9;  // bit k-1, IS_8
+}
+```
+- `OtaSessionStatus_size` = 50 B, `Message_size` **987, unchanged**.
+- `detail` codes: failures `no_join`, `declined`, `stalled`, `download_aborted`,
+  `rolled_back`, `old_version`, `no_confirm`, `offline`, `relay_failed`,
+  `ap_start`, `aborted`; refusals `sta_ota_busy`, `image_unconfirmed`,
+  `stopping`, `invalid_axis`, `queue_full`; session end `idle`, `hard_cap`,
+  `usb_host_gone`, `host_request`, `console`, `ap_start`, `not_running`.
+
+**Firmware records.**
+- *Axis record* (`axis_id = k`): every phase change, at once. While
+  `DOWNLOADING`: at most every 500 ms, and only if bytes moved. Otherwise a 2 s
+  heartbeat for the axis being served. One 1.29 MB download gives ~2 records/s
+  (native test `test_status_rate_download_budget`).
+- *Session record* (`AXIS_UNDEFINED`): every session state change; 2 s
+  heartbeat only while no axis is being served. Axis records are flushed
+  before the session record, so the session-end record (`STOPPING`/`IDLE`,
+  `detail` = why, masks = result) comes after every axis' final phase.
+- *Refusal* (`phase = REFUSED`, `detail` = code), sent at once.
+- **Every request gets an answer:** accepted or duplicate → the axis'
+  record; refused → `REFUSED`; a stop with no session → `IDLE`/`not_running`.
+  The plugin's 3 s old-gateway check relies on this.
+- Records are coalesced per poll (the latest phase wins) and built on
+  `CommManagerTask` only. Deviation: host requests no longer touch the
+  session from `SerialManagerTask` (a phase-1 race). They go through an
+  8-entry FreeRTOS mailbox drained before `poll()`. The record `Message` is a
+  `CommManager` member, not a stack copy.
+- `stop()` first steps the active axis once. The plugin confirms the last axis
+  from the relayed DeviceInfo and sends the stop before the gateway's next
+  poll; without this step that axis would be logged as FAILED (aborted).
+- UART0 `ota-ap …` is unchanged; console sessions also send records.
+
+**Plugin coordinator** (`GatewayOtaCoordinator`; deviation from §7.2: a class
+of its own, not a mode of `OtaUpdateCoordinator`, because it is driven by a
+status stream with early failures, refusals and a session to stop, not by
+version polling):
+- **Sequential from the plugin:** one `StartOtaUpdate{AXES_FROM_GATEWAY, k}`
+  at a time; the next one after axis k is done. The gateway's queue would
+  take all of them at once, but one at a time gives per-axis
+  `allow_downgrades`, retry and timeout. The session stays up between axes,
+  because the next request arrives within a second.
+- **Skip:** an axis on the gateway's version is "Already on vX" without
+  `force`. A `declined` failure for an axis whose version was unknown and
+  turns out equal is reported as up to date too.
+- **Confirm:** its own DeviceInfo, received after the gateway reported
+  `DOWNLOAD_DONE`, from a board whose uptime ≤ time since the request, with
+  version = the gateway's. If the gateway's `CONFIRMED` arrives without that
+  DeviceInfo, the plugin asks once and accepts the gateway's word after 10 s
+  ("confirmed by the gateway").
+- **Retry (1×):** `no_join`, `stalled`, `download_aborted`, `no_confirm`,
+  `old_version`, `relay_failed`, `ap_start`, `timeout` (90 s from the
+  request). **No retry:** `declined` (hint: tick "Reinstall"), `rolled_back`,
+  `offline`, session ended by someone else.
+- **Refusals:** `stopping` / `image_unconfirmed` are re-asked every 3 s for up
+  to 150 s. Any other refusal ends the run.
+- **Ends:** all axes done → stop sent (AP down now, not after 60 s idle);
+  user Stop → stop sent; USB port closed, or a gateway DeviceInfo whose uptime
+  is shorter than the run → run aborted, no stop.
+- **Old gateway:** checked before starting. Missing `SERVES_OTA_AP`, **or a
+  version < 0.4.8**, gives a dialog: "USB-flash the gateway first, or use
+  Begin OTA Update (household WiFi)". The version check exists because 0.4.7
+  serves but sends no status. As a backstop, no record within 3 s of the
+  first request → the same message; a stop is still sent, in case a 0.4.7
+  queued the axis.
+- **FFB:** `DiyFfbPlugin.SuppressFfbForOta` blocks every `FFBAction` write
+  while a run is active.
+
+**UI** (OTA tab, below USB Flash; deviation from §7.2: not inside
+`OtaSelectionDialog`, which stays the household path):
+- "Update axes from gateway" button. It gets an orange frame plus a hint line
+  ("Gateway runs v0.4.8, axis 2 v0.4.5.") when an online axis' version
+  differs. The plugin asks each axis that appears on CAN for its DeviceInfo
+  once, so the hint needs no dialog.
+- "Stop" button: also ends a console-started session.
+- "Reinstall same version" toggle (`force`).
+- Per-axis rows: name, from-version, progress bar, phase / result / failure
+  reason in plain words, red on failure. A session-level status line.
+- Confirmation dialog: per-axis `vA -> vB` lines (DOWNGRADE / skipped /
+  reinstall marked), then the §6.1 text. "Yes" is also the downgrade consent
+  (§4).
+- "Begin OTA Update" is disabled during a run; the household path and the
+  gateway path refuse each other.
+
+**USB Flash dialog:**
+- Checkbox "Then update the axes from the gateway", on by default. Shown only
+  when the selected port's role is `Gateway`.
+- After a successful flash (also via the CH343 fallback):
+  1. Wait ≤ 30 s for a gateway DeviceInfo that arrived after the flash
+     started, asking every 2 s.
+  2. Require version = the package's version, and the capability.
+  3. Wait ≤ 10 s for an axis online on CAN, then 3 s more.
+  4. Normal start, confirmation included.
+
+  The dialog mirrors the run's log lines.
+
+**Tests:**
+- Native: `test_status_rate`, `test_status_rate_download_budget`,
+  `test_refusal_text`. 95/95 pass.
+- C# scratch harness (`GatewayOtaCoordinator` + generated protocol, synthetic
+  clock): success over three axes with one up to date; each failure reason
+  retried / not retried; declined-but-equal; rolled back via DeviceInfo; a
+  stale `rolled_back` before the download ignored; `force` not confirmed by a
+  pre-reboot DeviceInfo; downgrade flag; old gateway at 3 s; USB loss;
+  transient and fatal refusals; a stale end record ignored; hard cap; 90 s
+  timeout + retry; gateway-only confirmation; cancel; late records. All pass.
+
+**Build 0.4.8:** RAM 105,624 B (32.2 %), flash 1,261,625 B (37.7 %). The
+`.bin` is 1,287,968 B, header walk equal, MD5 `dd10ad71…` = `update_info.json`.
+
+**Bench procedure for the phase-2 exit criterion** (gateway on 0.4.7 or
+older, axes on any 0.4.x, all on CAN, SimHub with this plugin):
+1. *Old gateway:* in the OTA tab, press "Update axes from gateway". Expect the
+   dialog "The gateway runs v0.4.x, which can't update the axes itself…"
+   within the ≤ 3 s DeviceInfo wait, and no `StartOtaUpdate` sent. The
+   no-record backstop only triggers for a gateway that claims ≥ 0.4.8 but
+   doesn't answer; the harness covers it, the bench can't without a
+   doctored build.
+2. *USB flash:* USB Flash… → gateway port → local `.ffbota` 0.4.8 →
+   checkbox on → Flash. The log shows "Waiting for the gateway to
+   reconnect…", "Gateway runs v0.4.8. Waiting for the axes on CAN…", then the
+   confirmation dialog with every axis `v0.4.x -> v0.4.8`. Answer Yes.
+3. Watch the OTA tab: per axis, "Joining the gateway's WiFi…" → "Downloading
+   n %" → "Installed, rebooting…" → "Updated to v0.4.8", one axis after the
+   other; FFB stays off (no `FFBAction` on the wire).
+4. At the end: "Done: N updated…", the gateway log shows `session stopped
+   (host_request)`. Every axis' DeviceInfo (log) reads v0.4.8, and the button
+   has no orange frame.
+5. Repeat with the button and "Reinstall same version" on: all axes
+   reinstall. Without it: "All axes already run v0.4.8".
+6. Pull the gateway's USB mid-download: the run ends "The gateway's USB
+   connection was lost…" and the gateway logs `usb_host_gone` on UART0.
+
 ## 8. Time estimates
 
 Per axis, sequential:
@@ -717,7 +873,7 @@ logs the scan and RSSI ([CommManager.cpp:260, 291](../../ESP32/src/CommManager.c
 |---|---|---|
 | **0** | Self-test + valid-marking + `rolled_back` (§5, §5.1) — **done in 0.4.6, compile + native tests only; hardware test deferred** | A panicking test build installed by OTA rolls back; a good build is `VALID` after ~10 s; USB-flashed builds unaffected |
 | **1** | Gateway: image verify/MD5/mmap, SoftAP (channel pick, TX power, random creds), own HTTP server, `AXES_FROM_GATEWAY` handling + relay, session timeouts. Debug serial command to trigger (§3.6) — **done in 0.4.7, compile + native tests only; hardware test deferred** | One unchanged 0.4.5 axis updates from the gateway on the bench; MD5/length check; download time measured |
-| **2** | Proto (§7.1) + plugin: coordinator mode, `OtaSessionStatus` progress, source choice, USB Flash dialog checkbox, confirmation dialog | From SimHub: USB-flash the gateway → all axes updated one by one → every DeviceInfo equals the gateway's; an old gateway is reported within 3 s |
+| **2** | Proto (§7.1) + plugin: coordinator mode, `OtaSessionStatus` progress, source choice, USB Flash dialog checkbox, confirmation dialog (§7.3) — **done in 0.4.8, build + native tests only; hardware test deferred** | From SimHub: USB-flash the gateway → all axes updated one by one → every DeviceInfo equals the gateway's; an old gateway is reported within 3 s |
 | **3** | Rig validation + fault injection table | All rows pass; RSSI at the rig logged; no gateway brown-out (reset_reason) across 10 full runs |
 | **4** (opt.) | Parallel serving (≤ max connections), concurrent requests | 4 axes in ≤ 60 s without gateway resets |
 | **5** | Docs (`ESP32/ARCHITECTURE.md`), UI makes "From gateway" the default | — |

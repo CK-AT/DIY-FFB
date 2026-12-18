@@ -43,22 +43,39 @@ const char *OtaApSession::state_name(State state) {
 }
 
 const char *OtaApSession::request_axis(AxisID axis, bool allow_downgrades, bool force, uint8_t gateway_id) {
-    if (!MessageTools::check_axis_id(axis)) return "invalid axis";
-    if (_state == State::Stopping) return "previous session still stopping";
+    if (!MessageTools::check_axis_id(axis)) return OtaAp::k_refused_invalid_axis;
+    if (_state == State::Stopping) return OtaAp::k_refused_stopping;
     uint8_t k = (uint8_t)axis;
     if (_state != State::Idle) {
-        if (_active_axis == k) return nullptr;  // already running: a duplicate request
-        for (uint8_t i = 0; i < _queue_len; i++) {
-            if (_queue[i] == k) return nullptr;
+        // Already running or queued: a duplicate request. Still answered with
+        // the axis' current record, so the host always hears back.
+        bool duplicate = (_active_axis == k);
+        for (uint8_t i = 0; i < _queue_len && !duplicate; i++) duplicate = (_queue[i] == k);
+        if (duplicate) {
+            mark_axis_dirty(k);
+            return nullptr;
         }
     }
-    if (_queue_len >= OtaAp::k_max_axes) return "queue full";
+    if (_queue_len >= OtaAp::k_max_axes) return OtaAp::k_refused_queue_full;
+    if (_state == State::Idle) {
+        // A new session: its status masks start empty. Any record of the
+        // previous session was flushed by the poll() that ended it.
+        _queued_mask = _confirmed_mask = _failed_mask = 0;
+        _axis_dirty = 0;
+        _session_detail = "";
+        for (auto &rate : _axis_rate) rate = OtaAp::StatusRate();
+        _session_rate = OtaAp::StatusRate();
+    }
     AxisRun &run = _runs[k - 1];
     run = AxisRun();
     run.axis = k;
     run.force = force;
     run.allow_downgrades = allow_downgrades;
     _queue[_queue_len++] = k;
+    _queued_mask |= (uint8_t)(1u << (k - 1));
+    _confirmed_mask &= (uint8_t)~(1u << (k - 1));  // a retry of a finished axis
+    _failed_mask &= (uint8_t)~(1u << (k - 1));
+    mark_axis_dirty(k);
     log_line("OTA AP: axis %u queued (%u in queue%s%s)", (unsigned)k, (unsigned)_queue_len, force ? ", force" : "",
         allow_downgrades ? ", downgrades allowed" : "");
     if (_state == State::Idle) begin_session(gateway_id);
@@ -87,11 +104,11 @@ void OtaApSession::begin_session(uint8_t gateway_id) {
     if (!OtaApServer::start(VERSION, CONTROL_BOARD, k_max_http_workers)) {
         log_line("OTA AP: session refused, HTTP server %s", OtaApServer::is_running() ? "still shutting down" : OtaApServer::error());
         abort_all("ap_start", now);
-        _state = State::Idle;
+        _session_detail = "ap_start";
+        set_state(State::Idle, now);
         return;
     }
-    _state = State::Scanning;
-    _t_state_ms = now;
+    set_state(State::Scanning, now);
     log_line("OTA AP: session start, serving v%s; scanning for a channel", VERSION);
     // The scan needs STA mode; the AP itself runs alone (WIFI_AP) afterwards.
     WiFi.mode(WIFI_STA);
@@ -120,13 +137,29 @@ void OtaApSession::bring_up_ap(uint8_t channel) {
     esp_wifi_get_max_tx_power(&quarter_dbm);
     log_line("OTA AP: AP '%s' on channel %u, WPA2 (16-char session key), TX %.1f dBm, max %u stations", _ssid, (unsigned)channel,
         quarter_dbm * 0.25f, (unsigned)_max_connections);
-    _state = State::Starting;
-    _t_state_ms = now;
+    set_state(State::Starting, now);
 }
 
 void OtaApSession::stop(const char *why) {
-    if (_state == State::Idle || _state == State::Stopping) return;
+    if (_state == State::Idle) {
+        // Answer a stop with nothing to stop; keeps "every request gets a
+        // record" true for the host's old-gateway detection.
+        _session_detail = "not_running";
+        _session_dirty = true;
+        return;
+    }
+    if (_state == State::Stopping) return;
     uint32_t now = millis();
+    // Settle the active axis first: the host confirms an axis from the relayed
+    // DeviceInfo and may send its stop before our next poll() has stepped that
+    // axis to Confirmed. It would otherwise be logged/reported as "aborted".
+    if (_active_axis && _state == State::Up) {
+        AxisRun &run = _runs[_active_axis - 1];
+        AxisObservation obs = _info[_active_axis - 1];
+        OtaApServer::observe(_active_axis, obs);
+        while (OtaAp::step(run, obs, now)) mark_axis_dirty(run.axis);
+        if (OtaAp::is_finished(run.phase)) finish_axis(run, now);
+    }
     abort_all("aborted", now);
     OtaApServer::request_stop();
     WiFi.softAPdisconnect(true);
@@ -134,8 +167,14 @@ void OtaApSession::stop(const char *why) {
     log_line("OTA AP: session stopped (%s) after %.1f s: %u confirmed, %u failed; AP down", why, secs(now - _t_start_ms),
         (unsigned)_confirmed, (unsigned)_failed);
     memset(_password, 0, sizeof(_password));
-    _state = State::Stopping;
+    _session_detail = why;
+    set_state(State::Stopping, now);
+}
+
+void OtaApSession::set_state(State state, uint32_t now) {
+    _state = state;
     _t_state_ms = now;
+    _session_dirty = true;
 }
 
 void OtaApSession::abort_all(const char *reason, uint32_t now) {
@@ -153,10 +192,14 @@ void OtaApSession::abort_all(const char *reason, uint32_t now) {
 }
 
 void OtaApSession::finish_axis(AxisRun &run, uint32_t now) {
+    uint8_t bit = (uint8_t)(1u << (run.axis - 1));
+    mark_axis_dirty(run.axis);
     if (run.phase == AxisPhase::Confirmed) {
+        _confirmed_mask |= bit;
         _confirmed++;
         log_line("OTA AP: axis %u CONFIRMED on v%s, %.1f s after the request", (unsigned)run.axis, VERSION, secs(now - run.t_request_ms));
     } else {
+        _failed_mask |= bit;
         _failed++;
         log_line("OTA AP: axis %u FAILED (%s)%s", (unsigned)run.axis, run.fail_reason,
             run.t_request_ms ? "" : ", never started");
@@ -171,6 +214,7 @@ void OtaApSession::start_next_axis(uint32_t now) {
     _queue_len--;
     AxisRun &run = _runs[k - 1];
     _active_axis = k;
+    _active_bytes = 0;
     if (!_hooks.axis_online(AxisID(k))) {
         OtaAp::fail(run, "offline", now);
         finish_axis(run, now);
@@ -201,6 +245,7 @@ void OtaApSession::start_next_axis(uint32_t now) {
     }
     if (_hooks.arm_quiet_window) _hooks.arm_quiet_window();
     OtaAp::on_request_sent(run, now);
+    mark_axis_dirty(k);
     _last_quarter = 0;
     _t_last_activity_ms = now;
     log_line("OTA AP: axis %u told to fetch %s%s%s", (unsigned)k, req.info_json_url, run.force ? " (force)" : "",
@@ -219,8 +264,12 @@ void OtaApSession::log_progress(AxisRun &run, const AxisObservation &obs, uint32
 }
 
 void OtaApSession::poll(void) {
-    if (_state == State::Idle) return;
     uint32_t now = millis();
+    if (_state != State::Idle) poll_session(now);
+    flush_status(millis());
+}
+
+void OtaApSession::poll_session(uint32_t now) {
     switch (_state) {
         case State::Scanning: {
             int16_t n = WiFi.scanComplete();
@@ -247,8 +296,7 @@ void OtaApSession::poll(void) {
                 snprintf(_host, sizeof(_host), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
                 OtaApServer::set_host(_host);
                 log_line("OTA AP: up after %.1f s, serving http://%s/a/<k>/update_info.json", secs(now - _t_start_ms), _host);
-                _state = State::Up;
-                _t_state_ms = now;
+                set_state(State::Up, now);
                 _t_last_activity_ms = now;
                 break;
             }
@@ -275,7 +323,9 @@ void OtaApSession::poll(void) {
                 AxisRun &run = _runs[_active_axis - 1];
                 AxisObservation obs = _info[_active_axis - 1];
                 OtaApServer::observe(_active_axis, obs);
+                _active_bytes = obs.bytes_sent;
                 while (OtaAp::step(run, obs, now)) {
+                    mark_axis_dirty(run.axis);
                     switch (run.phase) {
                         case AxisPhase::Joined:
                             log_line("OTA AP: axis %u joined, fetched update_info.json %.1f s after the request", (unsigned)run.axis,
@@ -299,7 +349,7 @@ void OtaApSession::poll(void) {
         }
         case State::Stopping:
             if (!OtaApServer::is_running()) {
-                _state = State::Idle;
+                set_state(State::Idle, now);  // detail stays: why it stopped
                 log_line("OTA AP: session ended");
             }
             return;
@@ -333,6 +383,76 @@ void OtaApSession::on_axis_device_info(AxisID axis, const DeviceInfo &info) {
     obs.info_rolled_back = info.rolled_back;
     log_line("OTA AP: axis %u DeviceInfo v%s, up %lu s%s", (unsigned)axis, info.fw_version, (unsigned long)info.uptime_s,
         info.rolled_back ? ", ROLLED BACK" : "");
+}
+
+// ---- status to the host (Plan 31 phase 2) ------------------------------------
+
+namespace {
+uint8_t wire_phase(AxisPhase phase) {
+    switch (phase) {
+        case AxisPhase::Queued: return OtaAxisPhase_OTA_AXIS_PHASE_QUEUED;
+        case AxisPhase::RequestSent: return OtaAxisPhase_OTA_AXIS_PHASE_REQUEST_SENT;
+        case AxisPhase::Joined: return OtaAxisPhase_OTA_AXIS_PHASE_JOINED;
+        case AxisPhase::Downloading: return OtaAxisPhase_OTA_AXIS_PHASE_DOWNLOADING;
+        case AxisPhase::DownloadDone: return OtaAxisPhase_OTA_AXIS_PHASE_DOWNLOAD_DONE;
+        case AxisPhase::Confirmed: return OtaAxisPhase_OTA_AXIS_PHASE_CONFIRMED;
+        case AxisPhase::Failed: return OtaAxisPhase_OTA_AXIS_PHASE_FAILED;
+    }
+    return OtaAxisPhase_OTA_AXIS_PHASE_NONE;
+}
+}  // namespace
+
+void OtaApSession::send_record(uint8_t axis, uint8_t phase, uint32_t bytes, const char *detail) {
+    if (!_hooks.send_status) return;
+    OtaSessionStatus st = OtaSessionStatus_init_zero;
+    switch (_state) {
+        case State::Idle: st.state = OtaSessionState_OTA_SESSION_STATE_IDLE; break;
+        case State::Scanning:
+        case State::Starting: st.state = OtaSessionState_OTA_SESSION_STATE_STARTING; break;
+        case State::Up: st.state = OtaSessionState_OTA_SESSION_STATE_UP; break;
+        case State::Stopping: st.state = OtaSessionState_OTA_SESSION_STATE_STOPPING; break;
+    }
+    st.axis_id = axis ? AxisID(axis) : AxisID_AXIS_UNDEFINED;
+    st.phase = (OtaAxisPhase)phase;
+    st.bytes_sent = bytes;
+    st.bytes_total = OtaApServer::image_state() == OtaApServer::ImageState::Ready ? OtaApServer::image().len : 0;
+    if (detail) strncpy(st.detail, detail, sizeof(st.detail) - 1);
+    st.queued_axes = _queued_mask;
+    st.confirmed_axes = _confirmed_mask;
+    st.failed_axes = _failed_mask;
+    _hooks.send_status(st);
+}
+
+void OtaApSession::report_refusal(AxisID axis, const char *code) {
+    send_record(MessageTools::check_axis_id(axis) ? (uint8_t)axis : 0, OtaAxisPhase_OTA_AXIS_PHASE_REFUSED, 0, code);
+}
+
+// Records are coalesced: a poll that sees an axis join and start downloading
+// sends one record with the latest phase. Axis records go first, so the
+// session-end record comes after the axes' final phases.
+void OtaApSession::flush_status(uint32_t now) {
+    bool running = (_state != State::Idle && _state != State::Stopping);
+    for (uint8_t k = 1; k <= OtaAp::k_max_axes; k++) {
+        uint8_t bit = (uint8_t)(1u << (k - 1));
+        if (!(_queued_mask & bit)) continue;
+        const AxisRun &run = _runs[k - 1];
+        bool changed = (_axis_dirty & bit) != 0;
+        bool live = running && (k == _active_axis);  // heartbeat/progress only for the axis being served
+        if (!changed && !live) continue;
+        uint32_t bytes = (k == _active_axis) ? _active_bytes : run.last_bytes;
+        if (!OtaAp::status_due(_axis_rate[k - 1], changed, run.phase == AxisPhase::Downloading, bytes, now)) continue;
+        send_record(k, wire_phase(run.phase), bytes, run.phase == AxisPhase::Failed ? run.fail_reason : "");
+        OtaAp::status_sent(_axis_rate[k - 1], bytes, now);
+        _axis_dirty &= (uint8_t)~bit;
+    }
+    // Session heartbeat only while nothing is being served (starting, or
+    // waiting for the idle timeout); otherwise the axis record carries the state.
+    bool live = running && _active_axis == 0;
+    if (!_session_dirty && !live) return;
+    if (!OtaAp::status_due(_session_rate, _session_dirty, false, 0, now)) return;
+    send_record(0, OtaAxisPhase_OTA_AXIS_PHASE_NONE, 0, running ? "" : _session_detail);
+    OtaAp::status_sent(_session_rate, 0, now);
+    _session_dirty = false;
 }
 
 void OtaApSession::print_key_to_uart(void) {

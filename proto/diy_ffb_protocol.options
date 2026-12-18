@@ -94,6 +94,10 @@ DeviceInfo.board                            max_length:32
 DeviceInfo.device_uid                       max_length:16
 DeviceInfo.reset_reason                     max_length:16
 
+OtaSessionStatus.axis_id                    int_size:IS_8
+OtaSessionStatus.detail                     max_length:20
+OtaSessionStatus.*_axes                     int_size:IS_8
+
 ConfigItem                                  skip_message:true
 
 ConfigItemsList                             skip_message:true
