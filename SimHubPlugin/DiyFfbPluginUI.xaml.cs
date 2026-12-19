@@ -1283,14 +1283,12 @@ namespace DiyFfb
         private void UpdateOtaSourceUi()
         {
             bool useLocal = OTASource_Local != null && OTASource_Local.IsChecked == true;
-            if (Panel_OtaPublic != null)
-            {
-                Panel_OtaPublic.IsEnabled = !useLocal;
-                Panel_OtaPublic.Opacity = useLocal ? 0.5 : 1.0;
-            }
+            // The firmware source (default/custom update_info.json) is shared by the
+            // USB Flash dialog and the household OTA, so it no longer depends on the
+            // household panel's "Local .ffbota" choice.
             if (Panel_OtaCustomUrl != null)
             {
-                Panel_OtaCustomUrl.IsEnabled = !useLocal && OTAUrl_Custom?.IsChecked == true;
+                Panel_OtaCustomUrl.IsEnabled = OTAUrl_Custom?.IsChecked == true;
                 Panel_OtaCustomUrl.Opacity = Panel_OtaCustomUrl.IsEnabled ? 1.0 : 0.5;
             }
             if (Panel_OtaLocal != null)
@@ -1976,8 +1974,11 @@ namespace DiyFfb
             error = string.Empty;
             try
             {
-                using (WebClient client = new WebClient())
+                // No cache: .NET Framework's WebClient may answer from the WinINet
+                // cache; a just-published update_info.json must show up at once.
+                using (WebClient client = new WebClient { CachePolicy = new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.NoCacheNoStore) })
                 {
+                    client.Headers[HttpRequestHeader.CacheControl] = "no-cache";
                     string json = client.DownloadString(url);
                     var payload = JsonConvert.DeserializeObject<OtaInfoPayload>(json);
                     if (payload?.Configurations == null || payload.Configurations.Count == 0)
@@ -1986,17 +1987,22 @@ namespace DiyFfb
                         return false;
                     }
 
-                    var boards = payload.Configurations.Select(cfg => cfg.Board).Distinct().ToList();
-                    var versions = payload.Configurations.Select(cfg => cfg.Version).Distinct().ToList();
-                    var md5s = payload.Configurations.Select(cfg => cfg.Md5).Distinct().ToList();
+                    // update_info.json lists every image (FFB board + input controllers,
+                    // 2026-12-19). This WiFi OTA path is for FFB boards only: show and
+                    // expect the entry of the board the FFB devices report, else the
+                    // first non-controller entry -- never "the first entry" by luck.
+                    var cfgEntry =
+                        payload.Configurations.FirstOrDefault(c => !string.IsNullOrWhiteSpace(reportedBoard)
+                            && string.Equals(c.Board, reportedBoard, StringComparison.OrdinalIgnoreCase))
+                        ?? payload.Configurations.FirstOrDefault(c => c.Board != null
+                            && !c.Board.StartsWith("DIY-FFB-InputController-", StringComparison.OrdinalIgnoreCase)
+                            && !string.Equals(c.Board, "DIY-FFB-Grip-S3-Zero", StringComparison.OrdinalIgnoreCase))
+                        ?? payload.Configurations[0];
 
-                    board = boards.Count == 1 ? boards[0] : "Multiple";
-                    version = versions.Count == 1 ? versions[0] : "Multiple";
-                    md5 = md5s.Count == 1 ? md5s[0] : "Multiple";
-                    if (versions.Count > 0)
-                    {
-                        expectedVersion = versions[0];
-                    }
+                    board = cfgEntry.Board ?? "-";
+                    version = cfgEntry.Version ?? "-";
+                    md5 = cfgEntry.Md5 ?? "-";
+                    expectedVersion = cfgEntry.Version ?? string.Empty;
                     return true;
                 }
             }

@@ -175,6 +175,9 @@ namespace DiyFfb
             try
             {
                 IReadOnlyList<PublishedFirmware> boards = await Task.Run(() => PublishedFirmware.List(infoUrl));
+                // Say where the list came from: the OTA panel's custom URL also applies
+                // here, and an unexpected list was otherwise hard to explain (2026-12-19).
+                Log($"Published firmware list: {infoUrl} ({boards.Count} image(s)).");
                 publishedBoards = boards;
                 ComboBox_Published.ItemsSource = boards;
                 ComboBox_Published.IsEnabled = boards.Count > 0;

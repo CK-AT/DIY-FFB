@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.Cache;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Text;
@@ -39,10 +40,24 @@ namespace DiyFfb.Flasher
         public override string ToString() => $"{Board} v{Version}";
 
         /// <summary>All boards listed in update_info.json at <paramref name="infoUrl"/>.</summary>
+        /// <summary>
+        /// A WebClient that never answers from a cache. .NET Framework's WebClient
+        /// may go through the WinINet cache; a just-published update_info.json must
+        /// show up at once. (A stale list seen 2026-12-19 turned out to be a custom
+        /// URL in the OTA settings, but caching would look exactly the same.)
+        /// </summary>
+        private static WebClient NewClient()
+        {
+            var client = new WebClient { CachePolicy = new RequestCachePolicy(RequestCacheLevel.NoCacheNoStore) };
+            client.Headers[HttpRequestHeader.CacheControl] = "no-cache";
+            client.Headers[HttpRequestHeader.Pragma] = "no-cache";
+            return client;
+        }
+
         public static IReadOnlyList<PublishedFirmware> List(string infoUrl)
         {
             byte[] json;
-            using (var client = new WebClient())
+            using (WebClient client = NewClient())
             {
                 json = client.DownloadData(infoUrl);
             }
@@ -78,7 +93,7 @@ namespace DiyFfb.Flasher
 
             try
             {
-                using (var client = new WebClient())
+                using (WebClient client = NewClient())
                 {
                     client.DownloadFile(PackageUrl, path + ".part");
                 }
