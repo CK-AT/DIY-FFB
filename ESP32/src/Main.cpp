@@ -739,6 +739,9 @@ void on_axis_action(const AxisAction &axis_action, CommChannel comm_channel) {
     }
 }
 
+// True while OTA has switched the servo torque off (see on_ota_state_change).
+static bool ota_torque_off = false;
+
 void on_ota_state_change(bool ota_active) {
     // Free core 1 for the duration of OTA. PhysicsTask (prio 10, pinned core 1)
     // otherwise keeps spinning its loop even with the servo paused, and under the
@@ -753,9 +756,40 @@ void on_ota_state_change(bool ota_active) {
             esp_task_wdt_delete(physics_task_handle);
             vTaskSuspend(physics_task_handle);
         }
-        if (servo) servo->pause();
+        if (servo) {
+            servo->pause();
+            // Torque OFF for the whole OTA (Plan 31 §6.1 decision). With the physics
+            // task suspended the drive gets no step pulses and would otherwise HOLD
+            // its last position energized for the ~30 s download -- fighting a hand
+            // or foot on the control, and drawing holding current while the board
+            // runs WiFi. Nothing gains from holding: a successful update reboots and
+            // re-homes anyway.
+            if (servo->get_state() == Servo::State::Enabled) {
+                if (servo->disable()) {
+                    ota_torque_off = true;
+                    LogOutput::printf("OTA: servo torque off for the update");
+                } else {
+                    LogOutput::printf("OTA: could not switch servo torque off, holding position");
+                }
+            }
+        }
     } else {
-        if (servo) servo->resume();
+        if (servo) {
+            servo->resume();
+            if (ota_torque_off) {
+                // OTA ended WITHOUT a reboot (failed / declined / aborted). The
+                // control may have been moved by hand while unpowered, so the old
+                // position can't be trusted: re-enable and re-home, exactly what a
+                // reboot after a successful update would do.
+                ota_torque_off = false;
+                if (servo->enable()) {
+                    servo->home();
+                    LogOutput::printf("OTA: ended without update, servo re-enabled, re-homing");
+                } else {
+                    LogOutput::printf("OTA: ended without update, servo re-enable FAILED (power-cycle the axis)");
+                }
+            }
+        }
         if (physics_task_handle) {
             vTaskResume(physics_task_handle);
             esp_task_wdt_add(physics_task_handle);

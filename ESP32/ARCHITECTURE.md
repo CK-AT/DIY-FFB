@@ -266,10 +266,12 @@ HTTP), `OtaApLogic.h`, `OtaHttp.h`, `OtaImage.h` (pure, native tests).
   second `rolled_back` are final.
 - **Progress:** `OtaSessionStatus` records to the host, ≤ 4 Hz.
 - **FFB:** while a session runs, the gateway drops `FFBAction` to the axes
-  and the plugin stops sending FFB. The axis pauses its servo (physics task
-  suspended, `servo->pause()`). The drive holds its position energized until
-  the reboot. Plan 31's "torque off during OTA" decision is not implemented
-  yet.
+  and the plugin stops sending FFB. The axis suspends its physics task and,
+  from 0.4.12, switches the servo **torque off** (`servo->disable()`) for the
+  whole OTA, so the control is free and draws no holding current. If OTA ends
+  without a reboot (failed/declined/aborted), it re-enables the drive and
+  re-homes, since the control may have been moved by hand. Axes on 0.4.11 and
+  older hold their position energized until the reboot.
 
 ### USB host detection (0.4.10+)
 

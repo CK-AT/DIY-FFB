@@ -1242,8 +1242,9 @@ first draft of this plan, in short:
 - The download time (estimate 17–20 s per axis, §8) has not been measured.
 - Phase 4 at batch 4: "4 axes in ≤ 60 s", plus a check that the gateway has
   no brown-out (`reset_reason`) across runs. Until then the default stays 2.
-- **Gap found while writing the docs:** the decision "new firmware turns servo
-  torque off during OTA" (§6.1) is **not implemented**. `on_ota_state_change`
-  ([Main.cpp](../../ESP32/src/Main.cpp)) still suspends physics and calls
-  `servo->pause()`, so an axis holds its position, energized, until the
-  reboot. This needs a firmware change.
+- **Torque off during OTA (§6.1): implemented in 0.4.12.** The gap was found
+  while writing the phase-5 docs. `on_ota_state_change`
+  ([Main.cpp](../../ESP32/src/Main.cpp)) now also calls `servo->disable()` when
+  OTA starts; if OTA ends without a reboot it re-enables and re-homes
+  (`servo->home()`), because the control may have moved while unpowered. Not
+  yet seen on hardware. Axes on ≤ 0.4.11 still hold position until the reboot.

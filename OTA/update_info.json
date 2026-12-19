@@ -2,9 +2,9 @@
   "Configurations": [
     {
       "Board": "CK-AT_A6_V1.0",
-      "MD5": "908dd9bda78ec6a9abbd17a5f11ae265",
+      "MD5": "4c9d4db2882e91bc0bdbfad34cb40fe2",
       "URL": "https://raw.githubusercontent.com/CK-AT/DIY-FFB/refs/heads/ck_grip/OTA/firmware_a6-ffb-v10-ck-at.bin",
-      "Version": "0.4.11"
+      "Version": "0.4.12"
     }
   ]
 }
