@@ -289,7 +289,9 @@ namespace DiyFfb
                 return true;
             }
             why = $"The gateway runs v{gatewayInfoVersion}, which can't update the axes itself (needs v{GatewayOtaMinVersion}+). " +
-                  "USB-flash the gateway first (USB Flash...), or use Begin OTA Update (household WiFi).";
+                  // Plan 31 phase 5: the household path now sits collapsed under "Other update methods",
+                  // so name where to find it.
+                  "USB-flash the gateway first (USB Flash...), or use the household WiFi OTA under \"Other update methods\".";
             return false;
         }
 

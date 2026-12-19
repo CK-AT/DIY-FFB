@@ -183,6 +183,127 @@ Messages are defined in `proto/diy_ffb_protocol.proto`:
 | `GatewayState` | Gateway→Host | Multi-axis presence |
 | `AxisAction` | Host→Axis | Commands (restart, homing, etc.) |
 
+## Firmware Updates
+
+Gateway and axes run the same PCB 13 image. The role comes from the stored
+axis ID at runtime, so the image a gateway runs is exactly the image its axes
+need. There are three ways to install firmware. All are started from the
+plugin's OTA tab.
+
+| Path | Use it for | How |
+|---|---|---|
+| **USB flash** ([Plan 29](../docs/plans/29_usb_port_detection_and_flasher.md)) | the gateway; any single board; recovering a board that won't boot | *USB Flash...*: the plugin's own C# ROM flasher writes a `.ffbota` (published release or local file) over the board's USB port. No WiFi needed |
+| **Gateway AP distribution** ([Plan 31](../docs/plans/31_gateway_ota_distribution.md)), **the default for the axes** | every axis, after the gateway was flashed | the gateway opens a short-lived access point and serves its own running image. *Update axes from gateway*, or automatically after a gateway USB flash (*Then update the axes from the gateway* in the USB Flash dialog, on by default). Needs a gateway on 0.4.8+; the axes can run any 0.4.x |
+| **Household-WiFi OTA**, the fallback | a gateway too old to serve (< 0.4.8), or a board without USB access | each board joins the household network and pulls `update_info.json` + `firmware.bin` from GitHub or from the plugin's local `.ffbota` server. *Other update methods* → *Begin OTA Update* |
+
+**Recommended flow:** USB-flash the gateway, then update the axes from it. The
+household path was unreliable at the rig (household APs at −63 to −80 dBm);
+the gateway is 1–2 m from the axes. The axes need no special firmware: the
+gateway relays the ordinary `StartOtaUpdate` that every 0.4.x axis already
+handles, pointed at its own AP.
+
+### OTA self-test and rollback (0.4.6+)
+
+Code: `OtaSelfTest.h` (pure decision), `OtaRollback.cpp`,
+`CommManager::update_ota_self_test()` (every 250 ms on `CommManagerTask`).
+
+- `verifyRollbackLater()` returns `true`, so an image installed by OTA boots
+  `PENDING_VERIFY`. The Arduino core no longer marks it valid before `setup()`.
+- It is marked valid once uptime ≥ 10 s, `setup()` is done, the role is known,
+  no OTA is running, and
+  - **axis:** the physics loop has run ≥ 10 s with a heartbeat < 1 s old, CAN
+    is online and the gateway's pings are seen;
+  - **gateway:** the USB host has the port open (DTR), or an axis is online on
+    CAN.
+- **Bench fallback:** without the bus/host condition, valid at uptime ≥ 120 s,
+  so a board on the bench doesn't roll back at its next power cycle.
+- **Any reset before confirmation rolls back** (panic, WDT, brown-out, power
+  cycle, `ESP.restart()`). The bootloader marks the pending entry `ABORTED` and
+  boots the previous slot. There is no second attempt.
+- USB-flashed images have no otadata entry (`UNDEFINED`) and are not affected.
+- While its own image is still pending, a board refuses OTA, because the
+  passive slot holds the only known-good image. A gateway also refuses to serve
+  an unconfirmed image (`image_unconfirmed`).
+- `DeviceInfo.rolled_back` comes from otadata (the last invalid slot is not
+  the running one). It is **persistent**: it means "the most recent OTA install
+  was rejected" until the next OTA install.
+
+### Gateway AP session (0.4.7+)
+
+Code: `OtaApSession` (SoftAP, queue, relay, status), `OtaApServer` (image +
+HTTP), `OtaApLogic.h`, `OtaHttp.h`, `OtaImage.h` (pure, native tests).
+
+- **Trigger:** only the plugin, with `StartOtaUpdate{target =
+  OTA_TARGET_AXES_FROM_GATEWAY, target_axis_id = k}`. `AXIS_UNDEFINED` stops
+  the session. The gateway never starts one by itself (axes stop FFB and
+  reboot). The UART0 `ota-ap` debug command was removed in 0.4.11.
+- **Image:** the running app partition, length from `esp_image_verify` and
+  checked against the own header walk, served from an `esp_partition_mmap`.
+  The MD5 is computed once per uptime.
+- **AP:** SSID `DIY-FFB-OTA-<gw id>-<4 hex>` (not hidden). WPA2 with a random
+  16-character key per session, never stored, logged or sent to the PC; it
+  only travels to the axes over ISO-TP. The channel comes from a ~1.6 s scan
+  (120 ms per channel): the least occupied of 1/6/11, counting APs within ±4
+  channels, with 6 on a tie or a failed scan. TX power is 8.5 dBm. Max
+  stations are max(6, queued axes), capped at 8.
+- **HTTP:** its own lwIP server on port 80 with `/a/<k>/update_info.json` and
+  `/a/<k>/firmware.bin`. Responses are HTTP/1.0 with `Content-Length`, because
+  `ESP32OTAPull` can't read chunked bodies. 4 + 1 worker tasks on core 1.
+- **Batch:** by default 2 axes in flight (plugin setting 1–4, sent as
+  `StartOtaUpdate.parallel_axes`). Relays are staggered by 5 s
+  (`OtaAp::k_stagger_ms`), so the axes reboot and re-home at different times.
+- **Offline axis:** an axis that is off CAN when its turn comes is waited for
+  up to 30 s (`k_online_wait_ms`) while the others go ahead. After that it
+  fails as `offline`.
+- **Timeouts per axis:** join 30 s, declined 25 s, stall 15 s, confirm 60 s.
+  **The session ends** after 60 s idle, at the 10 min hard cap, when the USB
+  host goes away (once it was seen), on a host stop, or if it is not up within
+  10 s.
+- **Retries are the plugin's** (`GatewayOtaCoordinator`). The gateway never
+  retries. The plugin retries every failure twice, then gives each failed axis
+  a final round. It also restarts a lost session (≤ 3 per run) and waits up to
+  60 s for a gateway that dropped off USB. Only an expected `declined` and a
+  second `rolled_back` are final.
+- **Progress:** `OtaSessionStatus` records to the host, ≤ 4 Hz.
+- **FFB:** while a session runs, the gateway drops `FFBAction` to the axes
+  and the plugin stops sending FFB. The axis pauses its servo (physics task
+  suspended, `servo->pause()`). The drive holds its position energized until
+  the reboot. Plan 31's "torque off during OTA" decision is not implemented
+  yet.
+
+### USB host detection (0.4.10+)
+
+The gateway decides "a host has the port open" with
+`DiyUsb::host_connected()`, which is `tud_cdc_n_connected()`, i.e. **DTR
+only**. The Arduino core's `(bool)USBCDC` needs DTR **and** RTS. The plugin
+(.NET `SerialPort`) never raises RTS, so up to 0.4.9 the gateway never saw the
+plugin as a host. The self-test fell back to the 120 s rule, the AP session's
+`usb_host_gone` stop could not fire, and DeviceInfo was not re-sent on a port
+open. Users of the check: the DeviceInfo re-send, the gateway self-test, and
+the AP session's host-gone stop.
+
+### DeviceInfo
+
+Besides `fw_version`, `build_timestamp`, `git_hash`, `board` and
+`device_uid`:
+
+| Field | Meaning |
+|---|---|
+| `reset_reason` | `esp_reset_reason()` as text (`POWERON`, `PANIC`, `TASK_WDT`, `BROWNOUT`, `USB`, …) |
+| `uptime_s` | seconds since boot. Together with `reset_reason`, it tells a real reboot from a USB-only reconnect |
+| `capabilities` | bitmask: `SERVES_OTA_AP` = 1, `OTA_SELF_TEST` = 2, `OTA_AP_PARALLEL` = 4. A gateway sends 7, an axis 2, firmware before 0.4.6 sends 0 |
+| `rolled_back` | the most recent OTA install was rolled back (persistent, see above) |
+
+**When it is sent:**
+
+- An axis sends it once after boot over ISO-TP, and the gateway relays it to
+  the host.
+- The gateway sends its own on every DTR rising edge. It repeats it 250 ms,
+  1 s and 2.5 s after the edge, until the first valid frame from the host
+  arrives. The host's `Open()` may discard the first frame (.NET and pyserial
+  clear their RX buffer around it).
+- Any board also answers a `DeviceInfoRequest`.
+
 ## Key Algorithms
 
 ### Force Curve (Automotive Pedal)

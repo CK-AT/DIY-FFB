@@ -861,58 +861,18 @@
                                             </TabItem.Header>
                                             <Border Background="#7F4E4E4E" CornerRadius="5,5,5,5" BorderThickness="0,2,0,0">
                                                 <StackPanel Width="540" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                                    <Label Content="OTA Setting" Height="15" Width="150" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial Black" HorizontalAlignment="Left" Margin="70,0,0,0"/>
-                                                    <StackPanel HorizontalAlignment="Left" Height="25" VerticalAlignment="Center" Width="540" Orientation="Horizontal">
-                                                        <Label Content="SSID:" Height="15" Width="40" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" Margin="72,0,0,0" FontSize="10"/>
-                                                        <TextBox x:Name="textbox_SSID" TextChanged="textbox_SSID_TextChanged" Height="20" Width="150" Padding="0,0,0,0" FontFamily="Arial" HorizontalAlignment="Left" BorderThickness="0,0,0,0" MaxLength="63" MinHeight="15" FontSize="10"/>
-                                                    </StackPanel>
-                                                    <StackPanel HorizontalAlignment="Left" Height="25" VerticalAlignment="Top" Width="540" Orientation="Horizontal">
-                                                        <Label Content="PASS:" Height="15" Width="40" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" Margin="72,0,0,0" FontSize="10"/>
-                                                        <PasswordBox x:Name="textbox_PASS" PasswordChanged="textbox_PASS_PasswordChanged" Height="20" Width="150" Padding="0,0,0,0" FontFamily="Arial" HorizontalAlignment="Left" BorderThickness="0,0,0,0" MaxLength="63" MinHeight="15" VerticalAlignment="Center"/>
-                                                    </StackPanel>
-                                                    <StackPanel HorizontalAlignment="Left" VerticalAlignment="Top" Orientation="Horizontal" Width="540" Height="20" Margin="0,2,0,0">
-                                                        <Label Content="Source:" Height="15" Width="80" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" Margin="72,0,0,0" FontSize="10"/>
-                                                        <RadioButton x:Name="OTASource_Public" Content="Public URL" GroupName="OTASource_options" Width="110" Height="20" BorderThickness="0,0,0,0" IsChecked="True" FontSize="10" Checked="OTASource_Public_Checked" ToolTip="Use a public update_info.json URL"/>
-                                                        <RadioButton x:Name="OTASource_Local" Content="Local .ffbota" GroupName="OTASource_options" Width="110" Height="20" Margin="5,0,0,0" BorderThickness="0,0,0,0" FontSize="10" Checked="OTASource_Local_Checked" ToolTip="Host update_info.json and firmware.bin from a local .ffbota container"/>
-                                                    </StackPanel>
-                                                    <StackPanel x:Name="Panel_OtaPublic" HorizontalAlignment="Left" VerticalAlignment="Top" Orientation="Horizontal" Width="540" Height="20" Margin="0,2,0,0">
-                                                        <Label Content="URL Mode:" Height="15" Width="80" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" Margin="72,0,0,0" FontSize="10"/>
-                                                        <RadioButton x:Name="OTAUrl_Default" Content="Default URL" GroupName="OTAUrl_options" Width="110" Height="20" BorderThickness="0,0,0,0" IsChecked="True" FontSize="10" Checked="OTAUrl_Default_Checked" ToolTip="Use the default project update_info.json"/>
-                                                        <RadioButton x:Name="OTAUrl_Custom" Content="Custom URL" GroupName="OTAUrl_options" Width="110" Height="20" Margin="5,0,0,0" BorderThickness="0,0,0,0" FontSize="10" Checked="OTAUrl_Custom_Checked" ToolTip="Use a custom update_info.json URL"/>
-                                                    </StackPanel>
-                                                    <StackPanel x:Name="Panel_OtaCustomUrl" HorizontalAlignment="Left" Height="25" VerticalAlignment="Top" Width="540" Orientation="Horizontal" Margin="0,2,0,0">
-                                                        <Label Content="Custom URL:" Height="15" Width="80" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" Margin="72,0,0,0" FontSize="10"/>
-                                                        <TextBox x:Name="TextBox_OtaCustomUrl" TextChanged="TextBox_OtaCustomUrl_TextChanged" Height="20" Width="320" Padding="0,0,0,0" FontFamily="Arial" HorizontalAlignment="Left" BorderThickness="0,0,0,0" FontSize="10" ToolTip="Public update_info.json URL"/>
-                                                    </StackPanel>
-                                                    <StackPanel x:Name="Panel_OtaLocal" HorizontalAlignment="Left" Height="25" VerticalAlignment="Top" Width="540" Orientation="Horizontal" Margin="0,2,0,0">
-                                                        <Label Content=".ffbota:" Height="15" Width="80" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" Margin="72,0,0,0" FontSize="10"/>
-                                                        <TextBox x:Name="TextBox_OtaFfbotaPath" Height="20" Width="250" Padding="0,0,0,0" FontFamily="Arial" HorizontalAlignment="Left" BorderThickness="0,0,0,0" FontSize="10" IsReadOnly="True" ToolTip="Selected .ffbota file"/>
-                                                        <styles:SHButtonPrimary x:Name="btn_browse_ota_ffbota" Click="btn_browse_ota_ffbota_Click" Width="70" Content="Browse" Height="20" HorizontalAlignment="Left" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" FontSize="10" Margin="6,0,0,0" ToolTip="Pick a .ffbota container"/>
-                                                    </StackPanel>
-                                                    <StackPanel x:Name="Panel_OtaLocalPort" HorizontalAlignment="Left" Height="20" VerticalAlignment="Top" Width="540" Orientation="Horizontal" Margin="0,2,0,0">
-                                                        <Label Content="Port:" Height="15" Width="80" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" Margin="72,0,0,0" FontSize="10"/>
-                                                        <TextBox x:Name="TextBox_OtaLocalPort" TextChanged="TextBox_OtaLocalPort_TextChanged" Height="20" Width="80" Padding="0,0,0,0" FontFamily="Arial" HorizontalAlignment="Left" BorderThickness="0,0,0,0" FontSize="10" ToolTip="Local OTA server port"/>
-                                                    </StackPanel>
-                                                    <StackPanel HorizontalAlignment="Left" Height="20" VerticalAlignment="Top" Width="540" Orientation="Horizontal">
-                                                        <Label Content="Board:" Height="15" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" Margin="72,0,0,0" FontSize="10"/>
-                                                        <TextBlock x:Name="TextBlock_OtaBoard" Text="-" Height="15" Width="120" Padding="0,0,0,0" VerticalAlignment="Center" FontFamily="Arial" FontSize="10" Margin="5,0,0,0" ToolTip="Board name from OTA metadata"/>
-                                                        <Label Content="Version:" Height="15" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" FontSize="10"/>
-                                                        <TextBlock x:Name="TextBlock_OtaVersion" Text="-" Height="15" Width="50" Padding="0,0,0,0" VerticalAlignment="Center" FontFamily="Arial" FontSize="10" Margin="5,0,0,0" ToolTip="Firmware version from OTA metadata"/>
-                                                        <Label Content="MD5:" Height="15" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" FontSize="10"/>
-                                                        <TextBlock x:Name="TextBlock_OtaMd5" Text="-" Height="15" Padding="0,0,0,0" VerticalAlignment="Center" FontFamily="Arial" FontSize="10" TextTrimming="CharacterEllipsis" Margin="5,0,0,0" ToolTip="MD5 from OTA metadata"/>
-                                                    </StackPanel>
-                                                    <StackPanel Height="20" Width="160" Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="70,0,0,0">
-                                                        <styles:SHToggleButton x:Name="Checkbox_Force_flash" Content="" IsChecked="False" FontSize="10" Width="35" Height="15" HorizontalAlignment="Left" FontFamily="Arial" ToolTip="Allow downgrades during OTA" RenderTransformOrigin="0.5,0.5" Margin="-10,0,0,0" />
-                                                        <Label Content="Allow Downgrade" Height="20" Width="130" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" FontSize="10" Margin="4,0,0,0"/>
-                                                    </StackPanel>
-                                                    <StackPanel Orientation="Horizontal" Margin="70,4,0,0">
-                                                        <styles:SHButtonPrimary x:Name="btn_start_ota" Click="btn_start_ota_Click" Width="160" Content="Begin OTA Update" Height="22" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" FontSize="10" MinHeight="20" />
-                                                    </StackPanel>
+                                                    <!-- Plan 31 phase 5: the gateway path is the default. USB-flash the gateway, then let it serve
+                                                         its image to the axes over its own short-lived access point. The household-WiFi OTA below is
+                                                         only a fallback (old gateway, no USB access), so it sits collapsed under "Other update methods". -->
+                                                    <Label Content="Firmware update" Height="15" Width="250" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial Black" HorizontalAlignment="Left" Margin="70,0,0,0"/>
+                                                    <TextBlock Text="Recommended: USB-flash the gateway, then update the axes from it. With &quot;Then update the axes from the gateway&quot; ticked in the USB Flash dialog, step 2 starts by itself after the flash. No household WiFi or internet needed." Width="440" HorizontalAlignment="Left" Margin="70,2,0,0" FontFamily="Arial" FontSize="10" TextWrapping="Wrap"/>
+                                                    <Label Content="1. Flash the gateway over USB" Height="15" Width="300" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial Black" HorizontalAlignment="Left" Margin="70,8,0,0"/>
                                                     <StackPanel Orientation="Horizontal" Margin="70,4,0,0">
                                                         <styles:SHButtonPrimary x:Name="btn_usb_flash" Click="btn_usb_flash_Click" Width="160" Content="USB Flash..." Height="22" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" FontSize="10" MinHeight="20" ToolTip="Flash a board over USB (no WiFi needed; also recovers a board that won't boot)" />
                                                     </StackPanel>
-                                                    <!-- Plan 31 phase 2: the gateway serves its own image to the axes over a short-lived access point. -->
-                                                    <Label Content="Update axes from gateway" Height="15" Width="250" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial Black" HorizontalAlignment="Left" Margin="70,10,0,0"/>
+                                                    <!-- Plan 31 phase 2: the gateway serves its own image to the axes over a short-lived access point.
+                                                         Same flow the USB Flash dialog's follow-up checkbox runs; the orange frame marks differing versions. -->
+                                                    <Label Content="2. Update the axes from the gateway" Height="15" Width="300" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial Black" HorizontalAlignment="Left" Margin="70,8,0,0"/>
                                                     <StackPanel Orientation="Horizontal" Margin="70,4,0,0">
                                                         <Border x:Name="Border_GatewayOtaHighlight" BorderThickness="2" CornerRadius="3" BorderBrush="Transparent">
                                                             <styles:SHButtonPrimary x:Name="btn_gateway_ota" Click="btn_gateway_ota_Click" Width="160" Content="Update axes from gateway" Height="22" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" FontSize="10" MinHeight="20" Margin="0,0,0,0" ToolTip="The gateway opens a short-lived WiFi access point and serves the firmware it runs to the axes (see Axes at once), restarting them one after another. No household WiFi or internet needed." />
@@ -957,6 +917,62 @@
                                                             </DataTemplate>
                                                         </ItemsControl.ItemTemplate>
                                                     </ItemsControl>
+                                                    <!-- Household-WiFi OTA (Begin OTA Update): each board downloads from the household network or a
+                                                         local .ffbota server. Kept intact as the fallback; collapsed so it is not mistaken for the default. -->
+                                                    <Expander x:Name="Expander_HouseholdOta" IsExpanded="False" HorizontalAlignment="Left" Width="474" Margin="66,10,0,6">
+                                                        <Expander.Header>
+                                                            <TextBlock Text="Other update methods: household WiFi OTA (fallback)" FontFamily="Arial Black" FontSize="10" VerticalAlignment="Center" ToolTip="Each board downloads from your home network or from a local .ffbota server on this PC. Use it if the gateway is too old to serve the axes, or cannot be reached over USB."/>
+                                                        </Expander.Header>
+                                                        <StackPanel Width="470" HorizontalAlignment="Left">
+                                                            <TextBlock Text="Only needed if the gateway cannot update the axes (firmware older than v0.4.8) or has no USB access. SSID and password are used for this path only." Width="430" HorizontalAlignment="Left" Margin="4,2,0,4" FontFamily="Arial" FontSize="10" TextWrapping="Wrap"/>
+                                                        <StackPanel HorizontalAlignment="Left" Height="25" VerticalAlignment="Center" Width="466" Orientation="Horizontal">
+                                                            <Label Content="SSID:" Height="15" Width="40" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" Margin="6,0,0,0" FontSize="10"/>
+                                                            <TextBox x:Name="textbox_SSID" TextChanged="textbox_SSID_TextChanged" Height="20" Width="150" Padding="0,0,0,0" FontFamily="Arial" HorizontalAlignment="Left" BorderThickness="0,0,0,0" MaxLength="63" MinHeight="15" FontSize="10"/>
+                                                        </StackPanel>
+                                                        <StackPanel HorizontalAlignment="Left" Height="25" VerticalAlignment="Top" Width="466" Orientation="Horizontal">
+                                                            <Label Content="PASS:" Height="15" Width="40" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" Margin="6,0,0,0" FontSize="10"/>
+                                                            <PasswordBox x:Name="textbox_PASS" PasswordChanged="textbox_PASS_PasswordChanged" Height="20" Width="150" Padding="0,0,0,0" FontFamily="Arial" HorizontalAlignment="Left" BorderThickness="0,0,0,0" MaxLength="63" MinHeight="15" VerticalAlignment="Center"/>
+                                                        </StackPanel>
+                                                        <StackPanel HorizontalAlignment="Left" VerticalAlignment="Top" Orientation="Horizontal" Width="466" Height="20" Margin="0,2,0,0">
+                                                            <Label Content="Source:" Height="15" Width="80" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" Margin="6,0,0,0" FontSize="10"/>
+                                                            <RadioButton x:Name="OTASource_Public" Content="Public URL" GroupName="OTASource_options" Width="110" Height="20" BorderThickness="0,0,0,0" IsChecked="True" FontSize="10" Checked="OTASource_Public_Checked" ToolTip="Use a public update_info.json URL"/>
+                                                            <RadioButton x:Name="OTASource_Local" Content="Local .ffbota" GroupName="OTASource_options" Width="110" Height="20" Margin="5,0,0,0" BorderThickness="0,0,0,0" FontSize="10" Checked="OTASource_Local_Checked" ToolTip="Host update_info.json and firmware.bin from a local .ffbota container"/>
+                                                        </StackPanel>
+                                                        <StackPanel x:Name="Panel_OtaPublic" HorizontalAlignment="Left" VerticalAlignment="Top" Orientation="Horizontal" Width="466" Height="20" Margin="0,2,0,0">
+                                                            <Label Content="URL Mode:" Height="15" Width="80" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" Margin="6,0,0,0" FontSize="10"/>
+                                                            <RadioButton x:Name="OTAUrl_Default" Content="Default URL" GroupName="OTAUrl_options" Width="110" Height="20" BorderThickness="0,0,0,0" IsChecked="True" FontSize="10" Checked="OTAUrl_Default_Checked" ToolTip="Use the default project update_info.json"/>
+                                                            <RadioButton x:Name="OTAUrl_Custom" Content="Custom URL" GroupName="OTAUrl_options" Width="110" Height="20" Margin="5,0,0,0" BorderThickness="0,0,0,0" FontSize="10" Checked="OTAUrl_Custom_Checked" ToolTip="Use a custom update_info.json URL"/>
+                                                        </StackPanel>
+                                                        <StackPanel x:Name="Panel_OtaCustomUrl" HorizontalAlignment="Left" Height="25" VerticalAlignment="Top" Width="466" Orientation="Horizontal" Margin="0,2,0,0">
+                                                            <Label Content="Custom URL:" Height="15" Width="80" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" Margin="6,0,0,0" FontSize="10"/>
+                                                            <TextBox x:Name="TextBox_OtaCustomUrl" TextChanged="TextBox_OtaCustomUrl_TextChanged" Height="20" Width="320" Padding="0,0,0,0" FontFamily="Arial" HorizontalAlignment="Left" BorderThickness="0,0,0,0" FontSize="10" ToolTip="Public update_info.json URL"/>
+                                                        </StackPanel>
+                                                        <StackPanel x:Name="Panel_OtaLocal" HorizontalAlignment="Left" Height="25" VerticalAlignment="Top" Width="466" Orientation="Horizontal" Margin="0,2,0,0">
+                                                            <Label Content=".ffbota:" Height="15" Width="80" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" Margin="6,0,0,0" FontSize="10"/>
+                                                            <TextBox x:Name="TextBox_OtaFfbotaPath" Height="20" Width="250" Padding="0,0,0,0" FontFamily="Arial" HorizontalAlignment="Left" BorderThickness="0,0,0,0" FontSize="10" IsReadOnly="True" ToolTip="Selected .ffbota file"/>
+                                                            <styles:SHButtonPrimary x:Name="btn_browse_ota_ffbota" Click="btn_browse_ota_ffbota_Click" Width="70" Content="Browse" Height="20" HorizontalAlignment="Left" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" FontSize="10" Margin="6,0,0,0" ToolTip="Pick a .ffbota container"/>
+                                                        </StackPanel>
+                                                        <StackPanel x:Name="Panel_OtaLocalPort" HorizontalAlignment="Left" Height="20" VerticalAlignment="Top" Width="466" Orientation="Horizontal" Margin="0,2,0,0">
+                                                            <Label Content="Port:" Height="15" Width="80" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" Margin="6,0,0,0" FontSize="10"/>
+                                                            <TextBox x:Name="TextBox_OtaLocalPort" TextChanged="TextBox_OtaLocalPort_TextChanged" Height="20" Width="80" Padding="0,0,0,0" FontFamily="Arial" HorizontalAlignment="Left" BorderThickness="0,0,0,0" FontSize="10" ToolTip="Local OTA server port"/>
+                                                        </StackPanel>
+                                                        <StackPanel HorizontalAlignment="Left" Height="20" VerticalAlignment="Top" Width="466" Orientation="Horizontal">
+                                                            <Label Content="Board:" Height="15" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" Margin="6,0,0,0" FontSize="10"/>
+                                                            <TextBlock x:Name="TextBlock_OtaBoard" Text="-" Height="15" Width="120" Padding="0,0,0,0" VerticalAlignment="Center" FontFamily="Arial" FontSize="10" Margin="5,0,0,0" ToolTip="Board name from OTA metadata"/>
+                                                            <Label Content="Version:" Height="15" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" FontSize="10"/>
+                                                            <TextBlock x:Name="TextBlock_OtaVersion" Text="-" Height="15" Width="50" Padding="0,0,0,0" VerticalAlignment="Center" FontFamily="Arial" FontSize="10" Margin="5,0,0,0" ToolTip="Firmware version from OTA metadata"/>
+                                                            <Label Content="MD5:" Height="15" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" FontSize="10"/>
+                                                            <TextBlock x:Name="TextBlock_OtaMd5" Text="-" Height="15" Padding="0,0,0,0" VerticalAlignment="Center" FontFamily="Arial" FontSize="10" TextTrimming="CharacterEllipsis" Margin="5,0,0,0" ToolTip="MD5 from OTA metadata"/>
+                                                        </StackPanel>
+                                                        <StackPanel Height="20" Width="160" Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="4,0,0,0">
+                                                            <styles:SHToggleButton x:Name="Checkbox_Force_flash" Content="" IsChecked="False" FontSize="10" Width="35" Height="15" HorizontalAlignment="Left" FontFamily="Arial" ToolTip="Allow downgrades during OTA" RenderTransformOrigin="0.5,0.5" Margin="-10,0,0,0" />
+                                                            <Label Content="Allow Downgrade" Height="20" Width="130" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" FontSize="10" Margin="4,0,0,0"/>
+                                                        </StackPanel>
+                                                        <StackPanel Orientation="Horizontal" Margin="4,4,0,0">
+                                                            <styles:SHButtonPrimary x:Name="btn_start_ota" Click="btn_start_ota_Click" Width="160" Content="Begin OTA Update" Height="22" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" FontSize="10" MinHeight="20" />
+                                                        </StackPanel>
+                                                        </StackPanel>
+                                                    </Expander>
                                                 </StackPanel>
                                             </Border>
                                         </TabItem>

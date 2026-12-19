@@ -5,7 +5,7 @@ Firmware for the force‑feedback axis used in the DIY-FFB project. It runs on s
 ## Hardware Targets
 - Boards: ESP32 DevKit, ESP32‑S3 DevKit C, SpeedCrafter, CK-AT prototypes (see `platformio.ini` environments and `include/Main.h` pinouts).
 - Sensors/actuation: ADS1256 load cell ADC, A6-series servo (or stepper in older builds), optional WS2812 status LED.
-- Connectivity: USB HID joystick, CAN bus, optional ESP‑Now; OTA updates via Wi‑Fi + GitHub (see `CommManager`).
+- Connectivity: USB HID joystick, CAN bus, optional ESP‑Now; OTA updates from the gateway's own access point, or via household Wi‑Fi + GitHub (see "Updating Firmware" below).
 
 ## Firmware Architecture (key modules)
 - `src/Main.cpp` – bootstraps hardware, launches the physics task at the ADC rate, pushes motor setpoints, and forwards FFB/axis actions.
@@ -28,6 +28,13 @@ pio run -e a6-ffb-v10-ck-at -t upload
 ```sh
 pio device monitor -b 115200
 ```
+
+## Updating Firmware (users)
+Use the SimHub plugin's OTA tab:
+1. **USB Flash...** the gateway with the new `.ffbota`. Leave *Then update the axes from the gateway* ticked.
+2. The gateway then updates the axes over its own short-lived WiFi access point. No household WiFi or internet is needed. You can also run this step any time with **Update axes from gateway**.
+
+Use the household-WiFi OTA (*Other update methods*) only for a gateway older than 0.4.8. Use USB Flash for a single board or to recover one. Details: [ARCHITECTURE.md › Firmware Updates](ARCHITECTURE.md#firmware-updates).
 
 ## OTA Update Helper
 - The OTA helper (`ESP32/sim/ota_update_cli.py`) can host a `.ffbota` container (manifest + firmware) over HTTP or point devices to a public `update_info.json`.

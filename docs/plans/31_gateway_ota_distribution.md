@@ -1153,7 +1153,7 @@ logs the scan and RSSI ([CommManager.cpp:260, 291](../../ESP32/src/CommManager.c
 | **2** | Proto (§7.1) + plugin: coordinator mode, `OtaSessionStatus` progress, source choice, USB Flash dialog checkbox, confirmation dialog (§7.3) — **done in 0.4.8, build + native tests only. Basic path confirmed on hardware 2026-12-18: axes updated from the gateway after a USB flash; one briefly-offline axis was skipped → fixed in phase 4. Hardware test still deferred for: fault injection, rollback, download time measurement** | From SimHub: USB-flash the gateway → all axes updated one by one → every DeviceInfo equals the gateway's; an old gateway is reported within 3 s |
 | **3** | Rig validation + fault injection table | All rows pass; RSSI at the rig logged; no gateway brown-out (reset_reason) across 10 full runs |
 | **4** | Parallel serving (≤ max connections), concurrent requests; plus the user's offline-axis fix (§7.4) — **done in 0.4.9, build + native tests only; hardware test deferred** | 4 axes in ≤ 60 s without gateway resets |
-| **5** | Docs (`ESP32/ARCHITECTURE.md`), UI makes "From gateway" the default | — |
+| **5** | Docs (`ESP32/ARCHITECTURE.md`), UI makes "From gateway" the default — **done in the plugin + docs, no firmware change (still 0.4.11)**. OTA tab reordered (§12) | — |
 
 ## 10. Fallback: CAN transport (condensed)
 
@@ -1206,3 +1206,44 @@ first draft of this plan, in short:
   broken image that the gateway pushes leaves that axis to USB recovery.
 - **Phase 0 self-test criteria** are a judgement call (too strict → bench
   rollbacks; too loose → misses). Review after phase 0.
+
+## 12. Status (2026-12-19, firmware 0.4.11)
+
+**Phase 5, as implemented** (plugin + docs only):
+- *OTA tab order.* Before: household-WiFi settings and "Begin OTA Update",
+  then "USB Flash...", then "Update axes from gateway". Now:
+  1. "Firmware update" with a one-line recommended flow;
+  2. "1. Flash the gateway over USB" (USB Flash...);
+  3. "2. Update the axes from the gateway" (unchanged controls, orange
+     highlight, batch, reinstall, progress rows);
+  4. "Other update methods: household WiFi OTA (fallback)", a collapsed
+     expander holding the old household section with its function unchanged.
+- The old-gateway message now points at "Other update methods".
+  `OtaSelectionDialog` is unchanged: it was always only the household path
+  (§7.3).
+- Docs: `ESP32/ARCHITECTURE.md` › Firmware Updates (the three paths, self-test
+  and rollback, AP session, DTR host detection, DeviceInfo). Short user
+  pointers in `ESP32/README.md` and `ESP32/BUILD.md`.
+
+**Confirmed on hardware:**
+- 2026-12-18: axes updated from the gateway after a USB flash with the
+  follow-up checkbox (gateway 0.4.8). One briefly-offline axis was skipped,
+  which led to the phase-4 offline wait.
+- The HTTP-failure retry hole was found on hardware too (§7.4). Its fixes
+  (plugin retry policy, gateway decline classification, axis GET retries) are
+  build + native/harness tested only.
+
+**Still pending (not tested on hardware):**
+- Phase 3: rig validation with RSSI logging per axis, and the whole
+  fault-injection table (§9). The wrong-MD5 / board-string debug flags don't
+  exist yet.
+- Phase 0 rollback on hardware: a panicking OTA image rolls back and
+  `rolled_back` is reported. A good image turns `VALID` after ~10 s.
+- The download time (estimate 17–20 s per axis, §8) has not been measured.
+- Phase 4 at batch 4: "4 axes in ≤ 60 s", plus a check that the gateway has
+  no brown-out (`reset_reason`) across runs. Until then the default stays 2.
+- **Gap found while writing the docs:** the decision "new firmware turns servo
+  torque off during OTA" (§6.1) is **not implemented**. `on_ota_state_change`
+  ([Main.cpp](../../ESP32/src/Main.cpp)) still suspends physics and calls
+  `servo->pause()`, so an axis holds its position, energized, until the
+  reboot. This needs a firmware change.

@@ -77,6 +77,8 @@ The build system automatically manages firmware versions.
 
 ## OTA Updates
 
+To install a build on a rig, USB-flash the gateway with the `.ffbota` from the plugin. The gateway then serves that image to the axes. The three update paths are in [ARCHITECTURE.md › Firmware Updates](ARCHITECTURE.md#firmware-updates).
+
 After a successful build, the OTA system creates:
 
 ```
