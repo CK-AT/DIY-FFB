@@ -2303,11 +2303,32 @@ namespace DiyFfb
         // whole board's USB, CH343 included, goes away.
         private const uint DeviceInfoRebootUptimeS = 30;
 
+        // Last logged DeviceInfo per source: estimated boot time + when it was logged.
+        // Firmware >= 0.4.11 repeats DeviceInfo up to 3x after a port open (the first
+        // frame can be lost to the host's RX-buffer clear), and the OTA tab asks for it
+        // too; without this every connect would log the same line several times.
+        private readonly Dictionary<string, (DateTime boot, DateTime logged)> lastDeviceInfoLog =
+            new Dictionary<string, (DateTime boot, DateTime logged)>();
+        private static readonly TimeSpan DeviceInfoLogDedupe = TimeSpan.FromSeconds(10);
+
         private void LogDeviceInfo(DeviceInfo info)
         {
             if (string.IsNullOrEmpty(info.ResetReason)) return;  // older firmware
             bool fromGateway = info.SourceCase == DeviceInfo.SourceOneofCase.GatewayId;
             string who = fromGateway ? $"Gateway {(int)info.GatewayId}" : $"Axis {(int)info.AxisId}";
+            DateTime nowUtc = DateTime.UtcNow;
+            DateTime boot = nowUtc - TimeSpan.FromSeconds(info.UptimeS);
+            lock (lastDeviceInfoLog)
+            {
+                // Same boot (within 3 s of clock/uptime jitter) logged moments ago: skip.
+                if (lastDeviceInfoLog.TryGetValue(who, out var last) &&
+                    Math.Abs((boot - last.boot).TotalSeconds) < 3 &&
+                    nowUtc - last.logged < DeviceInfoLogDedupe)
+                {
+                    return;
+                }
+                lastDeviceInfoLog[who] = (boot, nowUtc);
+            }
             var up = TimeSpan.FromSeconds(info.UptimeS);
             string upText = up.TotalHours >= 1 ? $"{(int)up.TotalHours} h {up.Minutes} min"
                           : up.TotalMinutes >= 1 ? $"{up.Minutes} min {up.Seconds} s" : $"{up.Seconds} s";

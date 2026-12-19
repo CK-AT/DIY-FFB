@@ -611,17 +611,11 @@ namespace DiyFfb
                 log?.Invoke(text, false);
             }
 
-            // The session ended under the axes being served (hard cap, console,
-            // USB host gone, ...). Only once the gateway took our request: a
-            // stale end record of the previous session must not fail a new one.
+            // The session ended under the axes being served (hard cap, USB host
+            // gone, ...). Only once the gateway took our request: a stale end
+            // record of the previous session must not fail a new one.
             bool ended = status.State == OtaSessionState.Idle || status.State == OtaSessionState.Stopping;
             bool hit = ended && runs.Any(r => r.State == RunState.InFlight && r.Accepted && !r.TResend.HasValue && !r.TGatewayConfirmed.HasValue);
-            if (hit && status.Detail == "console")
-            {
-                // Stopped on purpose at the UART console.
-                Abort("The gateway's session was stopped from its UART console.", sendStopToGateway: false);
-                return;
-            }
             if (hit)
             {
                 // Ended under us (hard cap, usb_host_gone while the link stayed
@@ -867,7 +861,6 @@ namespace DiyFfb
                 case "hard_cap": return "10 min limit reached";
                 case "usb_host_gone": return "the PC closed the gateway's USB port";
                 case "host_request": return "stopped by the plugin";
-                case "console": return "stopped from the UART console";
                 case "ap_start": return "the access point did not start";
                 case "not_running": return "no session was running";
                 case "": return "-";

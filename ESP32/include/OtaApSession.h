@@ -49,12 +49,8 @@ class OtaApSession {
         // with the axis' status record at the next poll().
         // parallel: StartOtaUpdate.parallel_axes (0 = keep the session's value,
         // 1 for a new session); clamped to OtaAp::k_max_parallel.
-        // console: from the UART0 "ota-ap" command. Only a session that the
-        // console started retries failed axes itself (OtaAp::retry_decision);
-        // the plugin runs the same policy, so any host request turns the
-        // gateway's own retries off for the session (no double retries).
-        const char *request_axis(AxisID axis, bool allow_downgrades, bool force, uint8_t gateway_id, uint32_t parallel = 0,
-                                 bool console = false);
+        // A failed axis is not retried here: the host runs the retry policy.
+        const char *request_axis(AxisID axis, bool allow_downgrades, bool force, uint8_t gateway_id, uint32_t parallel = 0);
         // Ends the session. why: short code, logged and sent to the host as the
         // session-end detail. When idle, the host still gets an IDLE record
         // ("not_running"), so its stop request is answered too.
@@ -71,14 +67,9 @@ class OtaApSession {
         bool active(void) const {
             return _state != State::Idle;
         }
-        void log_status(void);
-        // Bench aid ("ota-ap key"): the WPA2 key, to UART0 only, never to the
-        // host log. Whoever is on the CH343 can reflash the board anyway.
-        void print_key_to_uart(void);
 
     private:
         enum class State : uint8_t { Idle, Scanning, Starting, Up, Stopping };
-        static const char *state_name(State state);
         void begin_session(uint8_t gateway_id);
         void bring_up_ap(uint8_t channel);
         void serve_queue(uint32_t now);
@@ -87,7 +78,6 @@ class OtaApSession {
         static const char *axis_detail(const OtaAp::AxisRun &run);
         void step_axis(uint8_t k, uint32_t now, bool log_steps);
         void finish_axis(OtaAp::AxisRun &run, uint32_t now);
-        void requeue(uint8_t k);
         bool is_active(uint8_t k) const {
             return (_active_mask & (1u << (k - 1))) != 0;
         }
@@ -110,7 +100,6 @@ class OtaApSession {
         uint32_t _t_last_station_poll_ms = 0;
         uint8_t _stations = 0;
         bool _host_seen = false;
-        uint8_t _channel = 0;
         uint8_t _max_connections = OtaAp::k_default_max_connections;
         char _ssid[33] = {};
         char _password[OtaAp::k_password_len + 1] = {};
@@ -135,13 +124,6 @@ class OtaApSession {
         OtaAp::StatusRate _session_rate;
         // Progress/heartbeat records of all axes share this (OtaAp::StatusBudget).
         OtaAp::StatusBudget _progress_budget;
-        // Gateway-side retries (console-started sessions only).
-        bool _console_retries = false;
-        bool _final_round_used = false;
-        bool _aborting = false;            // abort_all running: never requeue
-        uint8_t _final_candidates = 0;     // bit (k-1): failed after its retries, one more pass at the end
-        uint8_t _attempts[OtaAp::k_max_axes] = {};   // relays since its last external request
-        uint8_t _rollbacks[OtaAp::k_max_axes] = {};
         // Latest DeviceInfo of each axis, kept across sessions: explains (or
         // not) an axis that fetched the JSON but no firmware (classify_decline).
         char _axis_version[OtaAp::k_max_axes][33] = {};

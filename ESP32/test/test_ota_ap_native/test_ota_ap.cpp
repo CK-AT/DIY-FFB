@@ -3,7 +3,7 @@
 //  - OtaHttp:  request parsing/routing, update_info.json (round-tripped through
 //              ArduinoJson with ESP32OTAPull's exact lookups), response headers
 //  - OtaAp:    channel pick, credentials, per-axis state machine, session
-//              timeouts, UART0 debug command
+//              timeouts, batch schedule, status records, decline classification
 #include <ArduinoJson.h>
 #include <unity.h>
 
@@ -950,7 +950,7 @@ void test_status_budget_parallel(void) {
     }
 }
 
-// ---- OtaAp: declined vs. client failure, retry policy (phase 4, user report) -----
+// ---- OtaAp: declined vs. client failure (phase 4, user report) ------------------
 
 void test_version_cmp(void) {
     TEST_ASSERT_EQUAL_INT(0, version_cmp("0.4.9", "0.4.9"));
@@ -994,69 +994,6 @@ void test_declined_window_restarts(void) {
     TEST_ASSERT_EQUAL_STRING("declined", run.fail_reason);  // the session then classifies it
 }
 
-void test_retry_policy(void) {
-    // Retried twice, then the final round, then final.
-    TEST_ASSERT_EQUAL(RetryDecision::Retry, retry_decision("client_failed", 1, 0, false));
-    TEST_ASSERT_EQUAL(RetryDecision::Retry, retry_decision("no_join", 2, 0, false));
-    TEST_ASSERT_EQUAL(RetryDecision::FinalRound, retry_decision("no_join", 3, 0, false));
-    TEST_ASSERT_EQUAL(RetryDecision::Final, retry_decision("no_join", 4, 0, true));
-    TEST_ASSERT_EQUAL(RetryDecision::Retry, retry_decision("something_new", 1, 0, false));  // unknown codes retry
-    // Final at once.
-    TEST_ASSERT_EQUAL(RetryDecision::Final, retry_decision("declined", 1, 0, false));
-    TEST_ASSERT_EQUAL(RetryDecision::Final, retry_decision("aborted", 1, 0, false));
-    // Rollback: once retried, twice final.
-    TEST_ASSERT_EQUAL(RetryDecision::Retry, retry_decision("rolled_back", 1, 1, false));
-    TEST_ASSERT_EQUAL(RetryDecision::Final, retry_decision("rolled_back", 2, 2, false));
-    TEST_ASSERT_EQUAL_UINT8(2, k_retry_count);
-}
-
-// ---- UART0 console --------------------------------------------------------------
-
-void test_console(void) {
-    ConsoleRequest r = parse_console("ota-ap 1");
-    TEST_ASSERT_EQUAL(ConsoleCmd::Start, r.cmd);
-    TEST_ASSERT_EQUAL_UINT8(0x01, r.axis_mask);
-    TEST_ASSERT_FALSE(r.force);
-
-    r = parse_console("  ota-ap 1,3 4 force downgrade\r");
-    TEST_ASSERT_EQUAL(ConsoleCmd::Start, r.cmd);
-    TEST_ASSERT_EQUAL_UINT8(0x0D, r.axis_mask);
-    TEST_ASSERT_TRUE(r.force);
-    TEST_ASSERT_TRUE(r.downgrade);
-
-    r = parse_console("ota-ap all");
-    TEST_ASSERT_EQUAL(ConsoleCmd::Start, r.cmd);
-    TEST_ASSERT_TRUE(r.all);
-
-    TEST_ASSERT_EQUAL(ConsoleCmd::Stop, parse_console("ota-ap stop").cmd);
-    TEST_ASSERT_EQUAL(ConsoleCmd::Status, parse_console("ota-ap status").cmd);
-    TEST_ASSERT_EQUAL(ConsoleCmd::Key, parse_console("ota-ap key").cmd);
-    TEST_ASSERT_EQUAL(ConsoleCmd::Help, parse_console("ota-ap").cmd);
-    TEST_ASSERT_EQUAL(ConsoleCmd::Help, parse_console("ota-ap force").cmd);
-    TEST_ASSERT_EQUAL(ConsoleCmd::Help, parse_console("ota-ap 9").cmd);
-    TEST_ASSERT_EQUAL(ConsoleCmd::Help, parse_console("ota-ap 1 bogus").cmd);
-    TEST_ASSERT_EQUAL(ConsoleCmd::None, parse_console("hello").cmd);
-    TEST_ASSERT_EQUAL(ConsoleCmd::None, parse_console("").cmd);
-    TEST_ASSERT_EQUAL(ConsoleCmd::None, parse_console("ota-apx 1").cmd);
-
-    // Phase 4: batch size. Its digit is not an axis.
-    r = parse_console("ota-ap all batch 2");
-    TEST_ASSERT_EQUAL(ConsoleCmd::Start, r.cmd);
-    TEST_ASSERT_TRUE(r.all);
-    TEST_ASSERT_EQUAL_UINT8(2, r.batch);
-    TEST_ASSERT_EQUAL_UINT8(0, r.axis_mask);
-    r = parse_console("ota-ap batch 4 1,2,3,4 force");
-    TEST_ASSERT_EQUAL(ConsoleCmd::Start, r.cmd);
-    TEST_ASSERT_EQUAL_UINT8(4, r.batch);
-    TEST_ASSERT_EQUAL_UINT8(0x0F, r.axis_mask);
-    TEST_ASSERT_TRUE(r.force);
-    TEST_ASSERT_EQUAL_UINT8(0, parse_console("ota-ap 1").batch);
-    TEST_ASSERT_EQUAL(ConsoleCmd::Help, parse_console("ota-ap all batch").cmd);
-    TEST_ASSERT_EQUAL(ConsoleCmd::Help, parse_console("ota-ap all batch 5").cmd);  // > k_max_parallel
-    TEST_ASSERT_EQUAL(ConsoleCmd::Help, parse_console("ota-ap all batch 0").cmd);
-    TEST_ASSERT_EQUAL(ConsoleCmd::Help, parse_console("ota-ap batch 2").cmd);      // no axes
-}
-
 int main(int argc, char **argv) {
     UNITY_BEGIN();
     RUN_TEST(test_image_length_synthetic);
@@ -1094,7 +1031,5 @@ int main(int argc, char **argv) {
     RUN_TEST(test_version_cmp);
     RUN_TEST(test_classify_decline);
     RUN_TEST(test_declined_window_restarts);
-    RUN_TEST(test_retry_policy);
-    RUN_TEST(test_console);
     return UNITY_END();
 }

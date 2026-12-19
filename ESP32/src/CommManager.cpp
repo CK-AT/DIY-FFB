@@ -168,27 +168,33 @@ void CommManager::periodic_task_func(void) {
         // core's `(bool)cdc()` (DTR && RTS) missed every plugin open.
         if (is_gateway()) {
             bool host = DiyUsb::host_connected();
-            if (host && !_host_connected) _device_info_sent = false;
+            if (host && !_host_connected) {
+                _device_info_sent = false;
+                _host_edge_us = now;
+                _info_repeat_idx = 0;
+                _host_frame_seen = false;
+            }
             _host_connected = host;
         }
         if (!_device_info_sent) {
             _device_info_sent = send_device_info(is_gateway() ? CommChannel::USB_SERIAL : CommChannel::ISOTP);
+        } else if (is_gateway() && _host_connected && _info_repeat_idx < k_info_repeats && !_host_frame_seen) {
+            // Same schedule as the InputController's Info: 250 ms, 1 s, 2.5 s after
+            // the DTR edge, stopped by the first frame the host sends.
+            static constexpr uint32_t k_info_repeat_us[k_info_repeats] = {250000, 1000000, 2500000};
+            if ((now - _host_edge_us) >= k_info_repeat_us[_info_repeat_idx]) {
+                _info_repeat_idx++;
+                send_device_info(CommChannel::USB_SERIAL);
+            }
         }
     }
     update_joystick_state();
     update_ota_state();
     update_ota_self_test();
     if (is_gateway()) {
-        // Axes seen on CAN since boot, for "ota-ap all": an axis in a short
-        // CAN gap at the moment of the command is still included (the
-        // session waits for it, bounded).
-        for (uint8_t idx = 0; idx < MessageTools::MAX_AXES_COUNT; idx++) {
-            if (is_online(MessageTools::axis_id_from_index(idx))) _axes_seen_mask |= (uint8_t)(1u << idx);
-        }
         process_ota_ap_requests();
         _ota_ap.poll();
     }
-    poll_console();
     pump_log(5);
 }
 
@@ -244,72 +250,6 @@ void CommManager::process_ota_ap_requests(void) {
             _ota_ap.report_refusal(axis, refusal);
         }
     }
-}
-
-// Phase-1 debug trigger on UART0 (CH343, 115200 8N1; the USB CDC port carries
-// only the framed protobuf protocol). See OtaAp::parse_console for the syntax.
-void CommManager::poll_console(void) {
-    for (uint8_t budget = 64; budget && Serial.available() > 0; budget--) {
-        int c = Serial.read();
-        if (c < 0) break;
-        if (c == '\r' || c == '\n') {
-            if (_console_len) {
-                _console_line[_console_len] = '\0';
-                handle_console_line(_console_line);
-                _console_len = 0;
-            }
-        } else if (_console_len < sizeof(_console_line) - 1) {
-            _console_line[_console_len++] = (char)c;
-        }
-    }
-}
-
-void CommManager::handle_console_line(const char *line) {
-    OtaAp::ConsoleRequest req = OtaAp::parse_console(line);
-    switch (req.cmd) {
-        case OtaAp::ConsoleCmd::None:
-            return;
-        case OtaAp::ConsoleCmd::Help:
-            Serial.printf("usage: ota-ap <axes|all> [force] [downgrade] [batch 1..4] | ota-ap stop | ota-ap status | ota-ap key   (axes: 1..8, e.g. 1,3)\n");
-            return;
-        default:
-            break;
-    }
-    if (!is_gateway()) {
-        Serial.printf("ota-ap: gateway only (this board is axis %d)\n", int(get_axis_id()));
-        return;
-    }
-    if (req.cmd == OtaAp::ConsoleCmd::Stop) {
-        _ota_ap.stop("console");
-        return;
-    }
-    if (req.cmd == OtaAp::ConsoleCmd::Status) {
-        _ota_ap.log_status();
-        return;
-    }
-    if (req.cmd == OtaAp::ConsoleCmd::Key) {
-        _ota_ap.print_key_to_uart();
-        return;
-    }
-    const char *refusal = ota_ap_refusal();
-    if (refusal) {
-        Serial.printf("ota-ap: refused: %s\n", OtaAp::refusal_text(refusal));
-        return;
-    }
-    uint8_t queued = 0;
-    for (uint8_t idx = 0; idx < MessageTools::MAX_AXES_COUNT; idx++) {
-        AxisID axis = MessageTools::axis_id_from_index(idx);
-        bool wanted = ((req.all ? _axes_seen_mask : req.axis_mask) & (1u << idx)) != 0;
-        if (wanted && req.all && !is_online(axis)) Serial.printf("ota-ap: axis %d seen since boot but offline now, the session waits for it\n", int(axis));
-        if (!wanted) continue;
-        const char *r = _ota_ap.request_axis(axis, req.downgrade, req.force, get_gateway_id(), req.batch, /*console*/ true);
-        if (r) {
-            Serial.printf("ota-ap: axis %d refused: %s\n", int(axis), OtaAp::refusal_text(r));
-        } else {
-            queued++;
-        }
-    }
-    if (!queued) Serial.printf("ota-ap: nothing queued%s\n", req.all ? " (no axis seen on CAN since boot)" : "");
 }
 
 // Plan 31 phase 0: decide when an OTA-installed image (PENDING_VERIFY) is good
@@ -767,6 +707,9 @@ void CommManager::on_gateway_packet_received(const uint8_t *buffer, size_t size,
     Message msg = Message_init_zero;
     uint16_t crc = *reinterpret_cast<const uint16_t *>(buffer + size - sizeof(uint16_t));
     if (MessageTools::check_and_decode_message(msg, buffer, size - sizeof(uint16_t), crc)) {
+        // A valid frame from the host proves it is reading: stop the DeviceInfo
+        // repeats that follow a port open.
+        if (comm_channel == CommChannel::USB_SERIAL) _host_frame_seen = true;
         on_gateway_message(msg, buffer, size, comm_channel);
     }
 }

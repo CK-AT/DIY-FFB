@@ -308,7 +308,7 @@ namespace DiyFfb
             }
             else
             {
-                SendGatewayOtaStop();  // also ends a session started from the UART0 console
+                SendGatewayOtaStop();  // also ends a session left over from an earlier run
             }
         }
 

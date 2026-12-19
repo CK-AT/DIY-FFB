@@ -8,7 +8,7 @@
 
 // Decisions of the gateway's OTA access-point session (Plan 31 §2.2, §3.3,
 // §3.5): channel pick, credentials, the per-axis state machine and the session
-// timeouts, plus the UART0 debug command parser. Pure logic with an injected
+// timeouts. Pure logic with an injected
 // clock, so the native tests cover it; the WiFi/CAN glue is OtaApSession.cpp.
 namespace OtaAp {
 
@@ -156,19 +156,6 @@ enum class AxisPhase : uint8_t {
     Confirmed,     // DeviceInfo after the reboot shows the gateway's version
     Failed,
 };
-
-inline const char *phase_name(AxisPhase phase) {
-    switch (phase) {
-        case AxisPhase::Queued: return "queued";
-        case AxisPhase::RequestSent: return "request_sent";
-        case AxisPhase::Joined: return "joined";
-        case AxisPhase::Downloading: return "downloading";
-        case AxisPhase::DownloadDone: return "download_done";
-        case AxisPhase::Confirmed: return "confirmed";
-        case AxisPhase::Failed: return "failed";
-    }
-    return "?";
-}
 
 // What the HTTP server and the CAN side have seen for this axis since the
 // request was relayed (the session clears the counters at relay time).
@@ -463,32 +450,6 @@ inline const char *classify_decline(const char *axis_version, const char *axis_b
     return k_fail_client;                                           // should have downloaded
 }
 
-// ---- retry policy (phase 4, reported by the user) --------------------------------
-// The plugin's policy, also run by the gateway itself for console-started
-// sessions: every failure is retried (unknown codes too), up to k_retry_count
-// times, then once more in a final round after every other axis is done, so a
-// transient problem neither blocks the batch nor depends on timing luck.
-// Final at once: an expected decline, a second rollback (the image is bad on
-// that axis), and a session stopped on purpose.
-constexpr uint8_t k_retry_count = 2;
-
-inline bool is_final_failure(const char *reason, uint8_t rollbacks) {
-    if (!reason) return false;
-    if (!strcmp(reason, k_fail_declined)) return true;
-    if (!strcmp(reason, "rolled_back")) return rollbacks >= 2;
-    if (!strcmp(reason, "aborted")) return true;  // session stopped (host / console)
-    return false;
-}
-
-enum class RetryDecision : uint8_t { Retry, FinalRound, Final };
-
-// attempts: relays made for this axis so far (>= 1 after a failure).
-inline RetryDecision retry_decision(const char *reason, uint8_t attempts, uint8_t rollbacks, bool final_round_used) {
-    if (is_final_failure(reason, rollbacks)) return RetryDecision::Final;
-    if (attempts < 1 + k_retry_count) return RetryDecision::Retry;
-    return final_round_used ? RetryDecision::Final : RetryDecision::FinalRound;
-}
-
 // ---- session end (§2.2 end condition) ---------------------------------------
 enum class StopReason : uint8_t { None, Idle, HardCap, HostGone };
 
@@ -509,8 +470,7 @@ struct SessionObservation {
         bool axis_in_progress = false;
         bool queue_empty = true;
         // The USB host had the CDC port open at some point during the session
-        // and has closed it since. A session started without a host (UART0
-        // debug trigger on the bench) is not tied to one.
+        // and has closed it since. Never set before a host was seen.
         bool host_lost = false;
 };
 
@@ -604,88 +564,6 @@ inline int pick_oldest_due(const StatusRate *rates, const bool *due, size_t n, u
         }
     }
     return best;
-}
-
-// ---- UART0 debug command (Plan 31 phase 1 trigger) --------------------------
-//   ota-ap <axes|all> [force] [downgrade] [batch N]   axes: "1", "1,3", "2 4"
-//                                                      N: 1..4 axes at once (phase 4)
-//   ota-ap stop
-//   ota-ap status
-//   ota-ap key      bench only: print the session's WPA2 key to UART0
-enum class ConsoleCmd : uint8_t { None, Start, Stop, Status, Key, Help };
-
-struct ConsoleRequest {
-        ConsoleCmd cmd = ConsoleCmd::None;
-        uint8_t axis_mask = 0;  // bit (k-1) for axis k; Start with all = 0
-        bool all = false;       // every axis online on CAN
-        bool force = false;
-        bool downgrade = false;
-        uint8_t batch = 0;      // 0 = not given (session default / current)
-};
-
-inline bool token_eq(const char *tok, size_t len, const char *word) {
-    return strlen(word) == len && strncmp(tok, word, len) == 0;
-}
-
-// Not an "ota-ap" line -> ConsoleCmd::None (left for other consumers). An
-// "ota-ap" line that does not parse -> Help.
-inline ConsoleRequest parse_console(const char *line) {
-    ConsoleRequest req;
-    const char *p = line;
-    auto next_token = [&p](const char *&tok, size_t &len) {
-        while (*p == ' ' || *p == '\t' || *p == ',' || *p == '\r' || *p == '\n') p++;
-        tok = p;
-        while (*p && *p != ' ' && *p != '\t' && *p != ',' && *p != '\r' && *p != '\n') p++;
-        len = (size_t)(p - tok);
-        return len > 0;
-    };
-    const char *tok;
-    size_t len;
-    if (!next_token(tok, len) || !token_eq(tok, len, "ota-ap")) return req;
-    req.cmd = ConsoleCmd::Help;
-    bool any = false;
-    while (next_token(tok, len)) {
-        if (token_eq(tok, len, "stop") && !any) {
-            req.cmd = ConsoleCmd::Stop;
-            return req;
-        }
-        if (token_eq(tok, len, "status") && !any) {
-            req.cmd = ConsoleCmd::Status;
-            return req;
-        }
-        if (token_eq(tok, len, "key") && !any) {
-            req.cmd = ConsoleCmd::Key;
-            return req;
-        }
-        if (token_eq(tok, len, "all")) {
-            req.all = true;
-        } else if (token_eq(tok, len, "force")) {
-            req.force = true;
-        } else if (token_eq(tok, len, "downgrade")) {
-            req.downgrade = true;
-        } else if (token_eq(tok, len, "batch")) {
-            // "batch N": N is a digit like an axis, so it is consumed here.
-            if (!next_token(tok, len) || len != 1 || tok[0] < '1' || tok[0] > ('0' + k_max_parallel)) {
-                req.cmd = ConsoleCmd::Help;
-                return req;
-            }
-            req.batch = (uint8_t)(tok[0] - '0');
-        } else if (len == 1 && tok[0] >= '1' && tok[0] <= ('0' + k_max_axes)) {
-            req.axis_mask |= (uint8_t)(1u << (tok[0] - '1'));
-        } else {
-            req.cmd = ConsoleCmd::Help;
-            return req;
-        }
-        any = true;
-    }
-    if (req.all || req.axis_mask) {
-        req.cmd = ConsoleCmd::Start;
-    } else {
-        req.cmd = ConsoleCmd::Help;
-        req.force = req.downgrade = false;
-        req.batch = 0;
-    }
-    return req;
 }
 
 }  // namespace OtaAp

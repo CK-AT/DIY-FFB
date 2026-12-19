@@ -35,19 +35,7 @@ float secs(uint32_t ms) {
 }
 }  // namespace
 
-const char *OtaApSession::state_name(State state) {
-    switch (state) {
-        case State::Idle: return "idle";
-        case State::Scanning: return "scanning";
-        case State::Starting: return "starting";
-        case State::Up: return "up";
-        case State::Stopping: return "stopping";
-    }
-    return "?";
-}
-
-const char *OtaApSession::request_axis(AxisID axis, bool allow_downgrades, bool force, uint8_t gateway_id, uint32_t parallel,
-                                       bool console) {
+const char *OtaApSession::request_axis(AxisID axis, bool allow_downgrades, bool force, uint8_t gateway_id, uint32_t parallel) {
     if (!MessageTools::check_axis_id(axis)) return OtaAp::k_refused_invalid_axis;
     if (_state == State::Stopping) return OtaAp::k_refused_stopping;
     uint8_t k = (uint8_t)axis;
@@ -61,13 +49,6 @@ const char *OtaApSession::request_axis(AxisID axis, bool allow_downgrades, bool 
         _session_rate = OtaAp::StatusRate();
         _progress_budget = OtaAp::StatusBudget();
         _batch = OtaAp::Batch();  // sequential unless the request says otherwise
-        _console_retries = console;
-        _final_round_used = false;
-        _final_candidates = 0;
-    } else if (!console && _console_retries) {
-        // The host takes over a console session: it retries, we don't.
-        _console_retries = false;
-        _final_candidates = 0;
     }
     // The latest non-zero batch size wins, also on a duplicate. Lowering it
     // never stops an axis already in flight; it only delays the next one.
@@ -94,9 +75,6 @@ const char *OtaApSession::request_axis(AxisID axis, bool allow_downgrades, bool 
     run.axis = k;
     run.force = force;
     run.allow_downgrades = allow_downgrades;
-    _attempts[k - 1] = 0;
-    _rollbacks[k - 1] = 0;
-    _final_candidates &= (uint8_t)~(1u << (k - 1));
     _queue[_queue_len++] = k;
     _queued_mask |= (uint8_t)(1u << (k - 1));
     _confirmed_mask &= (uint8_t)~(1u << (k - 1));  // a retry of a finished axis
@@ -147,7 +125,6 @@ void OtaApSession::begin_session(uint8_t gateway_id) {
 
 void OtaApSession::bring_up_ap(uint8_t channel) {
     uint32_t now = millis();
-    _channel = channel;
     // Room for the largest batch plus slack (a stale station from a retry must
     // not lock out the next axis) and for every queued axis; cap 8. Phase 4:
     // independent of the current batch, which a later request may raise.
@@ -203,8 +180,6 @@ void OtaApSession::set_state(State state, uint32_t now) {
 }
 
 void OtaApSession::abort_all(const char *reason, uint32_t now) {
-    _aborting = true;
-    _final_candidates = 0;
     for (uint8_t k = 1; k <= OtaAp::k_max_axes; k++) {
         if (!is_active(k)) continue;
         OtaAp::fail(_runs[k - 1], reason, now);
@@ -217,7 +192,6 @@ void OtaApSession::abort_all(const char *reason, uint32_t now) {
         OtaAp::fail(_runs[k - 1], reason, now);
         finish_axis(_runs[k - 1], now);
     }
-    _aborting = false;
 }
 
 void OtaApSession::finish_axis(AxisRun &run, uint32_t now) {
@@ -232,46 +206,10 @@ void OtaApSession::finish_axis(AxisRun &run, uint32_t now) {
         log_line("OTA AP: axis %u CONFIRMED on v%s, %.1f s after the request", (unsigned)k, VERSION, secs(now - run.t_request_ms));
         return;
     }
-    if (!strcmp(run.fail_reason, "rolled_back") && _rollbacks[k - 1] < 255) _rollbacks[k - 1]++;
-    // Failed before any relay (offline / relay_failed): still an attempt, so
-    // the retries stay bounded.
-    if (!run.t_request_ms && _attempts[k - 1] < 255) _attempts[k - 1]++;
-    // Console-started session: the gateway applies the plugin's retry policy
-    // itself (phase 4, after the user saw a sporadic "OTA: HTTP failed" axis
-    // stay failed). Requeued at the end, so the stagger and the other axes'
-    // turns are respected.
-    if (_console_retries && _state == State::Up && !_aborting) {
-        OtaAp::RetryDecision d = OtaAp::retry_decision(run.fail_reason, _attempts[k - 1], _rollbacks[k - 1], _final_round_used);
-        if (d == OtaAp::RetryDecision::Retry) {
-            log_line("OTA AP: axis %u failed (%s), retry %u/%u", (unsigned)k, run.fail_reason, (unsigned)_attempts[k - 1],
-                (unsigned)OtaAp::k_retry_count);
-            requeue(k);
-            return;
-        }
-        if (d == OtaAp::RetryDecision::FinalRound) {
-            _final_candidates |= bit;
-            log_line("OTA AP: axis %u failed (%s) after %u retries; once more in the final round", (unsigned)k, run.fail_reason,
-                (unsigned)OtaAp::k_retry_count);
-        }
-    }
+    // No retries here: the host (plugin) decides whether to request it again.
     _failed_mask |= bit;
     _failed++;
     log_line("OTA AP: axis %u FAILED (%s)%s", (unsigned)k, run.fail_reason, run.t_request_ms ? "" : ", never started");
-}
-
-// Back into the queue for another attempt (gateway-side retry), keeping its
-// flags and its attempt/rollback counts.
-void OtaApSession::requeue(uint8_t k) {
-    AxisRun &run = _runs[k - 1];
-    bool force = run.force, downgrades = run.allow_downgrades;
-    run = AxisRun();
-    run.axis = k;
-    run.force = force;
-    run.allow_downgrades = downgrades;
-    uint8_t bit = (uint8_t)(1u << (k - 1));
-    _failed_mask &= (uint8_t)~bit;
-    mark_axis_dirty(k);
-    if (_queue_len < OtaAp::k_max_axes) _queue[_queue_len++] = k;
 }
 
 uint8_t OtaApSession::in_flight_count(void) const {
@@ -362,7 +300,6 @@ bool OtaApSession::relay_axis(uint8_t k, uint32_t now) {
     if (!_hooks.relay(AxisID(k), msg)) return false;
     if (_hooks.arm_quiet_window) _hooks.arm_quiet_window();
     OtaAp::on_request_sent(run, now);
-    if (_attempts[k - 1] < 255) _attempts[k - 1]++;
     _active_mask |= (uint8_t)(1u << (k - 1));
     _batch.on_relayed(now);  // the next axis waits k_stagger_ms (staggered reboots)
     mark_axis_dirty(k);
@@ -446,18 +383,6 @@ void OtaApSession::poll_session(uint32_t now) {
             // Fill free batch slots, one relay per k_stagger_ms; axes waiting
             // for CAN don't hold a slot.
             serve_queue(now);
-            // Console sessions: the final round, once everything else is done.
-            if (_final_candidates && !_active_mask && !_queue_len) {
-                _final_round_used = true;
-                log_line("OTA AP: final round for the failed axes (mask 0x%02X)", (unsigned)_final_candidates);
-                for (uint8_t k = 1; k <= OtaAp::k_max_axes; k++) {
-                    if (!(_final_candidates & (1u << (k - 1)))) continue;
-                    if (_failed) _failed--;
-                    requeue(k);
-                }
-                _final_candidates = 0;
-                serve_queue(now);
-            }
             break;
         }
         case State::Stopping:
@@ -471,8 +396,7 @@ void OtaApSession::poll_session(uint32_t now) {
     }
     if (_state == State::Idle || _state == State::Stopping) return;
 
-    // USB host: a session is tied to a host only once one was seen (the UART0
-    // trigger on the bench may run without one).
+    // USB host: a session is tied to a host only once one was seen.
     bool host = _hooks.host_connected && _hooks.host_connected();
     OtaAp::SessionObservation so;
     so.now_ms = now;
@@ -631,32 +555,4 @@ void OtaApSession::flush_status(uint32_t now) {
     send_record(0, OtaAxisPhase_OTA_AXIS_PHASE_NONE, 0, running ? "" : _session_detail);
     OtaAp::status_sent(_session_rate, 0, now);
     _session_dirty = false;
-}
-
-void OtaApSession::print_key_to_uart(void) {
-    if (_state == State::Idle || _state == State::Stopping) {
-        Serial.printf("ota-ap: no session\n");
-        return;
-    }
-    Serial.printf("ota-ap: SSID '%s' key '%s' (this session only)\n", _ssid, _password);
-}
-
-void OtaApSession::log_status(void) {
-    if (_state == State::Idle) {
-        log_line("OTA AP: idle (image %s)", OtaApServer::image_state() == OtaApServer::ImageState::Ready ? OtaApServer::image().md5 : "not prepared");
-        return;
-    }
-    uint32_t now = millis();
-    log_line("OTA AP: %s for %.1f s, '%s' ch %u, %u station(s), %u of %u in flight, %u queued, %u confirmed, %u failed", state_name(_state),
-        secs(now - _t_start_ms), _ssid, (unsigned)_channel, (unsigned)_stations, (unsigned)in_flight_count(), (unsigned)_batch.parallel,
-        (unsigned)_queue_len, (unsigned)_confirmed, (unsigned)_failed);
-    for (uint8_t k = 1; k <= OtaAp::k_max_axes; k++) {
-        if (!is_active(k)) continue;
-        const AxisRun &run = _runs[k - 1];
-        AxisObservation obs;
-        OtaApServer::observe(k, obs);
-        log_line("OTA AP: axis %u %s for %.1f s, json %lu, bin %lu, %lu/%lu B", (unsigned)k, OtaAp::phase_name(run.phase),
-            secs(now - run.t_phase_ms), (unsigned long)obs.json_hits, (unsigned long)obs.bin_requests, (unsigned long)obs.bytes_sent,
-            (unsigned long)OtaApServer::image().len);
-    }
 }

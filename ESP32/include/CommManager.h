@@ -139,8 +139,6 @@ class CommManager {
         void handle_ota_ap_request(const StartOtaUpdate &request);
         void process_ota_ap_requests(void);
         const char *ota_ap_refusal(void);
-        void poll_console(void);
-        void handle_console_line(const char *line);
         void switch_ota_state(CommManager::OtaState new_state) {
             _ota_state = new_state;
             _ti_ota_state = micros();
@@ -210,6 +208,14 @@ class CommManager {
         WifiInfo _wifi_info;
         bool _device_info_sent = false;
         bool _host_connected = false;  // gateway: USB CDC DTR seen last loop
+        // DeviceInfo repeats after a host opens the port (see the loop): the frame
+        // sent right on the DTR edge can be thrown away by the host's open (.NET and
+        // pyserial clear their RX buffer around Open()). Repeat until the host shows
+        // it is reading (any valid frame from it over USB), at most k_info_repeats.
+        static constexpr uint8_t k_info_repeats = 3;
+        uint32_t _host_edge_us = 0;
+        uint8_t _info_repeat_idx = k_info_repeats;
+        volatile bool _host_frame_seen = false;  // set by the SerialManager task
         uint32_t _axis_ota_quiet_until = 0;
         // OTA self-test (Plan 31 phase 0), see update_ota_self_test()
         volatile bool _setup_done = false;
@@ -232,8 +238,4 @@ class CommManager {
         };
         QueueHandle_t _ota_ap_requests = nullptr;
         Message _ota_status_msg = Message_init_zero;
-        // UART0 debug console line buffer (the "ota-ap" command)
-        char _console_line[64] = {};
-        uint8_t _console_len = 0;
-        uint8_t _axes_seen_mask = 0;  // gateway: bit idx = axis seen online on CAN since boot ("ota-ap all")
 };
