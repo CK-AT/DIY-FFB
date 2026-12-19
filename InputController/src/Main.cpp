@@ -317,7 +317,7 @@ void handle_clear_config() {
         send_result(ie::Error::STORAGE_FAILED, "", "NVS erase failed");
         return;
     }
-    defaults::md500_collective(work);
+    defaults::board_default(board::kBuiltinConfig, work);
     ie::ValidationResult v;
     if (!codec::validate(work, board::kPolicy, candidate, v)) {
         // Can't happen for the compiled-in default (native-tested); don't run it.
@@ -338,11 +338,19 @@ void handle_command(const InputControllerCommand &cmd) {
             if (interval < kStreamMinMs) interval = kStreamMinMs;
             if (interval > kStreamMaxMs) interval = kStreamMaxMs;
             stream_interval_ms = interval;
+            // Stream diagnostics (live-view gap hunt): log (re)starts with the age of
+            // the previous keep-alive, so the host log shows whether keep-alives
+            // arrived late or the stream had been stopped for another reason.
+            if (!streaming) {
+                send_log(INPUT_CONTROLLER_LOG_INFO, "stream started (previous keep-alive %lu ms ago)",
+                         (unsigned long)(millis() - stream_keepalive_ms));
+            }
             stream_keepalive_ms = millis();
             streaming = true;
             break;
         }
         case INPUT_CONTROLLER_COMMAND_STOP_STREAM:
+            if (streaming) send_log(INPUT_CONTROLLER_LOG_INFO, "stream stopped by host");
             streaming = false;
             break;
         case INPUT_CONTROLLER_COMMAND_RESET_CALIBRATION:
@@ -411,7 +419,7 @@ void load_config() {
         // including the default (it may be the wrong config for this board).
         // `config` keeps the stored config if it decodes, so the plugin can
         // read it back and fix it.
-        if (st != config_store::LoadStatus::OK) defaults::md500_collective(config);
+        if (st != config_store::LoadStatus::OK) defaults::board_default(board::kBuiltinConfig, config);
         enter_safe_mode(INPUT_CONTROLLER_SAFE_MODE_BOOT_LOOP, "3 boots in a row ended within 10 s");
         return;
     }
@@ -438,19 +446,23 @@ void load_config() {
             break;
     }
 
-    // Nothing stored: the built-in MD500 config, carrying over the old grip
-    // firmware's calibration if there is one (§5.2). Not written back: it is
-    // re-derived each boot until the plugin (or save_calibration) stores a
-    // config, and the old keys stay so a downgrade still finds them.
-    defaults::md500_collective(config);
+    // Nothing stored: the board's built-in config (MD500 on the S3-Zero, the
+    // Warthog on the DevKitC). On the MD500 the old grip firmware's
+    // calibration is carried over if there is one (§5.2). Not written back: it
+    // is re-derived each boot until the plugin (or save_calibration) stores a
+    // config, and the old keys stay so a downgrade still finds them. Other
+    // boards never ran the grip firmware and have no AxisProc to put it in, so
+    // they don't even look.
+    defaults::board_default(board::kBuiltinConfig, config);
     config_source = INPUT_CONTROLLER_CONFIG_SOURCE_DEFAULT;
     int32_t min_abs = 0, span = 0;
-    if (config_store::load_grip_calibration(min_abs, span) && defaults::apply_grip_calibration(config, min_abs, span)) {
+    if (defaults::board_default_migrates_grip(board::kBuiltinConfig) &&
+        config_store::load_grip_calibration(min_abs, span) && defaults::apply_grip_calibration(config, min_abs, span)) {
         if (codec::validate(config, board::kPolicy, candidate, v)) {
             config_source = INPUT_CONTROLLER_CONFIG_SOURCE_DEFAULT_MIGRATED;
             return;
         }
-        defaults::md500_collective(config);  // implausible old values: ignore them
+        defaults::board_default(board::kBuiltinConfig, config);  // implausible old values: ignore them
     }
     if (!codec::validate(config, board::kPolicy, candidate, v)) {
         enter_safe_mode(INPUT_CONTROLLER_SAFE_MODE_CONFIG_INVALID, "built-in config invalid");
@@ -482,7 +494,7 @@ void setup() {
     // 2. Config: NVS read + validation, nothing configured touched yet.
     load_config();
     if (safe_mode) {
-        defaults::identity(running_identity);  // default identity in safe mode
+        defaults::board_default_identity(board::kBuiltinConfig, running_identity);  // default identity in safe mode
     } else {
         running_identity = config.identity;
     }
@@ -559,12 +571,38 @@ void loop() {
 
     // Live view, only while asked for (§7): never flood the link by default.
     if (streaming) {
-        if (now - stream_keepalive_ms > kStreamKeepAliveMs) {
+        // Age from a FRESH millis(), not `now`: `now` is taken at the top of loop(),
+        // before frame_link.poll() handles a START_STREAM keep-alive that stamps
+        // stream_keepalive_ms = millis(). Whenever the millisecond ticked over in
+        // between, `now - stamp` wrapped to 4294967295 > kStreamKeepAliveMs and the
+        // keep-alive itself stopped the stream -- the live view then froze until the
+        // next keep-alive 2-3 s later (hardware log, 2026-12-19).
+        const uint32_t keepalive_age = millis() - stream_keepalive_ms;
+        if (keepalive_age > kStreamKeepAliveMs) {
             streaming = false;
+            send_log(INPUT_CONTROLLER_LOG_WARNING, "stream stopped: no keep-alive for %lu ms",
+                     (unsigned long)keepalive_age);
         } else if (now - last_stream_ms >= stream_interval_ms) {
             last_stream_ms = now;
             engine.read_diagnostics();
             send_state();
+        }
+    }
+
+    // TX diagnostics: frames the link could not deliver (host not reading -> cut
+    // after the 20 ms stall, or not sent at all). Reported at most once a second,
+    // and only once frames go out again, so the line itself can reach the host.
+    {
+        static uint32_t reported_cut = 0, reported_dropped = 0, last_tx_report_ms = 0;
+        uint32_t cut = frame_link.cut_frames(), dropped = frame_link.dropped_frames();
+        if ((cut != reported_cut || dropped != reported_dropped) && now - last_tx_report_ms >= 1000 &&
+            DiyUsb::host_connected()) {
+            last_tx_report_ms = now;
+            uint32_t dc = cut - reported_cut, dd = dropped - reported_dropped;
+            reported_cut = cut;
+            reported_dropped = dropped;
+            send_log(INPUT_CONTROLLER_LOG_WARNING, "USB TX: %lu frames cut, %lu not sent since last report",
+                     (unsigned long)dc, (unsigned long)dd);
         }
     }
 

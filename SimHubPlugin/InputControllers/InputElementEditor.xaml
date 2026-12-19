@@ -21,6 +21,8 @@
                                     ToolTip="The MD500 collective grip (the firmware's first-boot default): 4 buttons on GPIO 8-11, AS5600 on I2C 1/2 -> X, threshold button 5."/>
             <styles:SHButtonPrimary x:Name="btn_template_warthog" Content="Warthog example" Click="btn_template_warthog_Click" Height="24" MinHeight="20" Padding="10,0,10,0" FontFamily="Arial" FontSize="10" VerticalContentAlignment="Center" Margin="0,0,6,4"
                                     ToolTip="Thrustmaster Warthog grip: 3-byte shift chain on CS 4 / SCK 5 / MISO 6, bit n -> button n+1. No hats yet."/>
+            <styles:SHButtonPrimary x:Name="btn_template_warthog_devkitc" Content="Warthog (DevKitC)" Click="btn_template_warthog_devkitc_Click" Height="24" MinHeight="20" Padding="10,0,10,0" FontFamily="Arial" FontSize="10" VerticalContentAlignment="Center" Margin="0,0,6,4"
+                                    ToolTip="Thrustmaster Warthog grip on an ESP32-S3-DevKitC-1 (that board's first-boot default): CS 8 / SCK 9 / MISO 10, 8-poll debounce, bit n -> button n+1. No hats yet."/>
             <styles:SHButtonPrimary x:Name="btn_template_empty" Content="Empty" Click="btn_template_empty_Click" Height="24" MinHeight="20" Padding="10,0,10,0" FontFamily="Arial" FontSize="10" VerticalContentAlignment="Center" Margin="0,0,6,4"
                                     ToolTip="Remove every element (the USB identity stays): start from scratch."/>
         </WrapPanel>

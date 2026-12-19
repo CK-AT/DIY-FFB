@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO.Ports;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using DiyFfb.InputControllerProtocol;
 
 namespace DiyFfb.InputControllers
@@ -30,6 +31,15 @@ namespace DiyFfb.InputControllers
         private readonly InputControllerBackupStore backups;
         private Timer timer;
         private int tickBusy;
+        // The device scan runs on its own task, NOT inside Tick(): a WMI scan can
+        // take seconds on a slow PC, and while it ran inside Tick() every following
+        // tick was skipped (tickBusy) -- no Service(), so no stream keep-alive. A
+        // scan longer than the firmware's 5 s keep-alive timeout would stop the
+        // stream. (Suspected for the 2026-12-19 live-view gaps, but those turned out
+        // to be a millis() wrap in the firmware, fixed in 0.2.8; this stays as
+        // robustness: keep-alives never wait for device discovery.)
+        private int scanBusy;
+        private const int SlowScanLogMs = 1500;
         private int suspendCount;
         private long tickCount;
         private string lastPortNames;
@@ -72,7 +82,7 @@ namespace DiyFfb.InputControllers
             disposed = true;
             timer?.Dispose();
             timer = null;
-            SpinWait.SpinUntil(() => Volatile.Read(ref tickBusy) == 0, 3000);
+            SpinWait.SpinUntil(() => Volatile.Read(ref tickBusy) == 0 && Volatile.Read(ref scanBusy) == 0, 3000);
             foreach (var c in Connections)
             {
                 c.StopStream();
@@ -93,7 +103,7 @@ namespace DiyFfb.InputControllers
         {
             Interlocked.Increment(ref suspendCount);
             // A tick already past its suspend check finishes (and maybe opens) first.
-            SpinWait.SpinUntil(() => Volatile.Read(ref tickBusy) == 0, 5000);
+            SpinWait.SpinUntil(() => Volatile.Read(ref tickBusy) == 0 && Volatile.Read(ref scanBusy) == 0, 5000);
             foreach (var c in Connections)
             {
                 c.Close(InputControllerLinkState.Suspended, "Port released for the USB flasher");
@@ -139,12 +149,40 @@ namespace DiyFfb.InputControllers
                     if (wasOpen && !c.IsOpen) retryPending = true;
                 }
 
-                if (++tickCount % ScanEveryTicks == 0 && ScanNeeded())
+                if (++tickCount % ScanEveryTicks == 0 && Volatile.Read(ref scanBusy) == 0 && ScanNeeded())
                 {
-                    // Re-check: Suspend() waits for us, so either it sees us busy
-                    // and waits, or we see it here and back off.
-                    if (Volatile.Read(ref suspendCount) > 0) return;
-                    Scan();
+                    // One scan at a time, off the tick thread (see scanBusy). Set the
+                    // flag before the suspend re-check: Suspend() waits for it, so
+                    // either it sees us busy and waits, or we see it here and back off.
+                    if (Interlocked.Exchange(ref scanBusy, 1) == 1) return;
+                    if (Volatile.Read(ref suspendCount) > 0 || disposed)
+                    {
+                        Interlocked.Exchange(ref scanBusy, 0);
+                        return;
+                    }
+                    Task.Run(() =>
+                    {
+                        var sw = System.Diagnostics.Stopwatch.StartNew();
+                        try
+                        {
+                            if (Volatile.Read(ref suspendCount) == 0 && !disposed) Scan();
+                        }
+                        catch (Exception)
+                        {
+                            // Never let a scan error escape the task.
+                        }
+                        finally
+                        {
+                            Interlocked.Exchange(ref scanBusy, 0);
+                        }
+                        if (sw.ElapsedMilliseconds > SlowScanLogMs)
+                        {
+                            foreach (var c in Connections)
+                            {
+                                if (c.IsOpen) c.Note($"device scan took {sw.ElapsedMilliseconds} ms (runs in the background, the live stream keeps going)");
+                            }
+                        }
+                    });
                 }
             }
             catch (Exception)

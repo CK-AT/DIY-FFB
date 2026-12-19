@@ -31,6 +31,16 @@ namespace DiyFfb.InputControllers
     public partial class InputControllersControl : UserControl
     {
         private const int RefreshMs = 50;
+        // Diagnostics for "the live view froze": a tick gap above this is a UI-thread
+        // stall (logged to the controller's log); no state frame for longer than the
+        // stale limit while streaming is shown in the live status line.
+        private const int UiStallLogMs = 500;
+        private const int LiveStaleMs = 400;
+        private DateTime lastTickUtc = DateTime.MinValue;
+        private DateTime lastStateUtc = DateTime.MinValue;
+        // Link counters when the current gap started; logged with the counters at its
+        // end so the log shows whether frames arrived damaged or not at all.
+        private string gapStartStats;
         private const int MaxLogItems = 300;
         private static readonly string[] AxisNames = { "X", "Y", "Z", "Rx", "Ry", "Rz", "Rudder", "Throttle" };
 
@@ -100,6 +110,9 @@ namespace DiyFfb.InputControllers
         {
             if (IsVisible)
             {
+                // Time spent hidden is not a UI stall, and old frames aren't "stale".
+                lastTickUtc = DateTime.MinValue;
+                lastStateUtc = DateTime.MinValue;
                 seenVersion = -1;
                 timer.Start();
                 OnTick();
@@ -112,8 +125,32 @@ namespace DiyFfb.InputControllers
             }
         }
 
+        private void Btn_copy_log_Click(object sender, RoutedEventArgs e)
+        {
+            if (logItems.Count == 0) return;
+            try
+            {
+                Clipboard.SetText(string.Join(Environment.NewLine, logItems));
+            }
+            catch (Exception)
+            {
+                // Clipboard busy (another app holds it): nothing to do, the user retries.
+            }
+        }
+
         private void OnTick()
         {
+            DateTime nowUtc = DateTime.UtcNow;
+            if (lastTickUtc != DateTime.MinValue)
+            {
+                double gapMs = (nowUtc - lastTickUtc).TotalMilliseconds;
+                if (gapMs > UiStallLogMs)
+                {
+                    selected?.Note($"UI stalled {gapMs:0} ms (live view not refreshed meanwhile)");
+                }
+            }
+            lastTickUtc = nowUtc;
+
             InputControllerManager m = Manager;
             if (m == null)
             {
@@ -142,7 +179,21 @@ namespace DiyFfb.InputControllers
                 InputControllerState state = selected.TakeState();
                 if (state != null)
                 {
+                    if (gapStartStats != null)
+                    {
+                        selected.Note($"live stream gap of {(nowUtc - lastStateUtc).TotalSeconds:0.0} s ended. " +
+                                      $"At start: {gapStartStats}. Now: {selected.LinkStats()}");
+                        gapStartStats = null;
+                    }
+                    lastStateUtc = nowUtc;
                     ApplyState(state);
+                }
+                else if (lastStateUtc != DateTime.MinValue && (nowUtc - lastStateUtc).TotalMilliseconds > LiveStaleMs)
+                {
+                    // Make a frozen view visible instead of showing stale "pressed" buttons
+                    // as if they were current.
+                    if (gapStartStats == null) gapStartStats = selected.LinkStats() ?? "(no port)";
+                    Text_LiveStatus.Text = $"no data for {(nowUtc - lastStateUtc).TotalSeconds:0.0} s (values shown are stale)";
                 }
             }
             else if (selected.IsStreaming)
@@ -212,6 +263,7 @@ namespace DiyFfb.InputControllers
             }
             selected?.StopStream();
             selected = next;
+            lastStateUtc = DateTime.MinValue;  // no frame from the new device yet
             seenVersion = -1;
             logSeq = 0;
             logItems.Clear();

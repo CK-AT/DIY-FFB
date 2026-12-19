@@ -219,6 +219,7 @@ namespace DiyFfb
             }
 
             string board = useLocal ? localPackage.Board : published.Board;
+            boardCheckNote = null;  // a previous, cancelled attempt's note
             string mismatch = BoardMismatch(port, board);
             if (mismatch != null && !Confirm(mismatch + "\n\nFlash it anyway?"))
             {
@@ -232,8 +233,10 @@ namespace DiyFfb
             }
 
             // Decided before flashing: the port's role is gone once it re-enumerates.
+            // Never after controller firmware: a gateway port being converted into
+            // an input controller has no axes to update afterwards.
             bool thenAxes = port.Role == UsbPortRole.Gateway && updateAxesFromGateway != null
-                            && CheckBox_ThenAxes.IsChecked == true;
+                            && CheckBox_ThenAxes.IsChecked == true && !IsControllerFirmware(board);
             bool flashed = false;
             // Any gateway DeviceInfo after this instant comes from the new image:
             // the plugin's port is released for the whole flash.
@@ -241,6 +244,11 @@ namespace DiyFfb
 
             SetBusy(true);
             TextBox_Log.Clear();
+            if (boardCheckNote != null)
+            {
+                Log(boardCheckNote);
+                boardCheckNote = null;
+            }
             FirmwarePackage package = null;
             UsbPort recovery = null;
             try
@@ -295,43 +303,92 @@ namespace DiyFfb
         }
 
         /// <summary>
-        /// .ffbota board names of input-controller firmware (Plan 30 §8): the old
-        /// GripController build and its successor, the InputController. Both run on
-        /// the same S3-Zero, so either may go onto a controller port during the
-        /// transition.
+        /// .ffbota board names of input-controller firmware (Plan 30 §8): every
+        /// InputController build is "DIY-FFB-InputController-&lt;board&gt;" (S3-Zero,
+        /// S3-DevKitC, ...), so a new board needs no change here; plus the old
+        /// GripController build, which may still go onto a controller port during
+        /// the transition.
         /// </summary>
-        private static readonly string[] ControllerBoards =
+        private const string ControllerBoardPrefix = "DIY-FFB-InputController-";
+        private const string LegacyGripBoard = "DIY-FFB-Grip-S3-Zero";
+        private string boardCheckNote;
+
+        /// <summary>
+        /// Board name the running input controller on <paramref name="port"/> reported
+        /// (InputControllerInfo.board), matched by USB serial or COM name; null when the
+        /// plugin has no info from it.
+        /// </summary>
+        private string RunningControllerBoard(UsbPort port)
         {
-            "DIY-FFB-Grip-S3-Zero",
-            "DIY-FFB-InputController-S3-Zero",
-        };
+            var manager = plugin?.InputControllers;
+            if (manager == null) return null;
+            foreach (var c in manager.Connections)
+            {
+                bool same = (port.UsbSerial != null && c.Serial != null && string.Equals(port.UsbSerial, c.Serial, StringComparison.OrdinalIgnoreCase))
+                            || string.Equals(port.Com, c.Com, StringComparison.OrdinalIgnoreCase);
+                if (same && !string.IsNullOrWhiteSpace(c.Info?.Board)) return c.Info.Board;
+            }
+            return null;
+        }
+
+        /// <summary>The legacy grip package name is the S3-Zero InputController board.</summary>
+        private static bool SameControllerBoard(string a, string b)
+        {
+            string Norm(string x) => string.Equals(x, LegacyGripBoard, StringComparison.OrdinalIgnoreCase)
+                ? ControllerBoardPrefix + "S3-Zero" : x;
+            return string.Equals(Norm(a), Norm(b), StringComparison.OrdinalIgnoreCase);
+        }
 
         private static bool IsControllerFirmware(string board)
         {
-            foreach (string name in ControllerBoards)
-            {
-                if (string.Equals(board, name, StringComparison.OrdinalIgnoreCase)) return true;
-            }
-            return false;
+            return board != null
+                && (board.StartsWith(ControllerBoardPrefix, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(board, LegacyGripBoard, StringComparison.OrdinalIgnoreCase));
         }
 
         /// <summary>
         /// Why <paramref name="board"/> looks wrong for <paramref name="port"/>, or
         /// null. Controller firmware (GripController / InputController, see
-        /// <see cref="ControllerBoards"/>) is its own image; FFB boards are checked
-        /// against what the connected devices report.
+        /// <see cref="IsControllerFirmware"/>) is its own image; FFB boards are
+        /// checked against what the connected devices report.
         /// </summary>
         private string BoardMismatch(UsbPort port, string board)
         {
             bool controllerFirmware = IsControllerFirmware(board);
             if (port.Role == UsbPortRole.InputController)
             {
-                return controllerFirmware ? null : $"{port.Label} is an input controller, but this firmware is for {board}.";
+                if (!controllerFirmware)
+                {
+                    return $"{port.Label} is an input controller, but this firmware is for {board}.";
+                }
+                // Controller firmware is per board (S3-Zero, DevKitC, ...): pin rules,
+                // built-in default config and flash layout differ. Compare with the
+                // board the running controller reports in its Info.
+                string running = RunningControllerBoard(port);
+                if (running == null)
+                {
+                    // Logged after the dialog clears its log for the flash run.
+                    boardCheckNote = $"Note: can't check the board, {port.Label} hasn't reported its info " +
+                                     $"(not connected in the Input Controllers tab?). Make sure this firmware ({board}) is for it.";
+                    return null;
+                }
+                if (!SameControllerBoard(running, board))
+                {
+                    return $"{port.Label} reports board {running}, but this firmware is for {board}.\n\n" +
+                           "Controller firmware is board specific (allowed pins, built-in default config, flash size). " +
+                           "Only continue if you know this board really is a " + board.Substring(Math.Min(board.Length, ControllerBoardPrefix.Length)) + ".";
+                }
+                return null;
             }
             if (controllerFirmware)
             {
+                // Deliberate on a board that is being repurposed (e.g. the HOTAS
+                // gateway's DevKitC becoming an InputController), so a confirm,
+                // not a block: say what the board turns into.
                 return port.Role == UsbPortRole.Gateway || port.Role == UsbPortRole.Axis
-                    ? $"{port.Label} is an FFB board, but this is input controller firmware ({board})."
+                    ? $"{port.Label} is running FFB firmware, but this is input controller firmware ({board}).\n\n" +
+                      "Only continue if you are converting this board into an input controller: it then stops " +
+                      "being an FFB device and comes back as a new USB joystick (new COM port, game bindings for it must be redone)."
                     : $"This is input controller firmware ({board}); make sure {port.Label} is the controller.";
             }
             if (!string.IsNullOrWhiteSpace(reportedBoard)

@@ -147,11 +147,23 @@
                 <!-- Log -->
                 <Border Style="{StaticResource Panel}">
                     <StackPanel>
-                        <TextBlock Text="LOG" Style="{StaticResource SectionTitle}"/>
-                        <ListBox x:Name="List_Log" Height="140" Background="Transparent" BorderThickness="0"
+                        <DockPanel>
+                            <Button x:Name="btn_copy_log" DockPanel.Dock="Right" Content="Copy log" Padding="8,1" FontSize="10"
+                                    ToolTip="Copy the whole log of this controller to the clipboard" Click="Btn_copy_log_Click"/>
+                            <TextBlock Text="LOG" Style="{StaticResource SectionTitle}"/>
+                        </DockPanel>
+                        <!-- Lines wrap instead of being cut off at the panel edge (diagnostic
+                             lines with link counters are long). -->
+                        <ListBox x:Name="List_Log" Height="160" Background="Transparent" BorderThickness="0"
                                  FontFamily="Consolas" FontSize="10" Foreground="#FFE0E0E0"
                                  VirtualizingStackPanel.IsVirtualizing="True" VirtualizingStackPanel.VirtualizationMode="Recycling"
-                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"/>
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <TextBlock Text="{Binding}" TextWrapping="Wrap"/>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
                     </StackPanel>
                 </Border>
             </StackPanel>

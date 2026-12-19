@@ -1,0 +1,220 @@
+{
+  "identity": {
+    "productName": "DIY-FFB-HOTAS-Warthog",
+    "pid": 33329
+  },
+  "i2cBuses": [],
+  "digitalPins": [],
+  "as5600": [],
+  "shiftChains": [
+    {
+      "id": 1,
+      "sck": 9,
+      "miso": 10,
+      "cs": 8,
+      "bytes": 3,
+      "freqHz": 500000,
+      "spiMode": 0,
+      "debouncePolls": 8,
+      "activeLow": true,
+      "disconnectOnAllZero": true
+    }
+  ],
+  "axisProcs": [],
+  "thresholdButtons": [],
+  "buttonMaps": [
+    {
+      "source": {
+        "source": 1,
+        "bit": 0
+      },
+      "outputButton": 0,
+      "invert": false
+    },
+    {
+      "source": {
+        "source": 1,
+        "bit": 1
+      },
+      "outputButton": 1,
+      "invert": false
+    },
+    {
+      "source": {
+        "source": 1,
+        "bit": 2
+      },
+      "outputButton": 2,
+      "invert": false
+    },
+    {
+      "source": {
+        "source": 1,
+        "bit": 3
+      },
+      "outputButton": 3,
+      "invert": false
+    },
+    {
+      "source": {
+        "source": 1,
+        "bit": 4
+      },
+      "outputButton": 4,
+      "invert": false
+    },
+    {
+      "source": {
+        "source": 1,
+        "bit": 5
+      },
+      "outputButton": 5,
+      "invert": false
+    },
+    {
+      "source": {
+        "source": 1,
+        "bit": 6
+      },
+      "outputButton": 6,
+      "invert": false
+    },
+    {
+      "source": {
+        "source": 1,
+        "bit": 7
+      },
+      "outputButton": 7,
+      "invert": false
+    },
+    {
+      "source": {
+        "source": 1,
+        "bit": 8
+      },
+      "outputButton": 8,
+      "invert": false
+    },
+    {
+      "source": {
+        "source": 1,
+        "bit": 9
+      },
+      "outputButton": 9,
+      "invert": false
+    },
+    {
+      "source": {
+        "source": 1,
+        "bit": 10
+      },
+      "outputButton": 10,
+      "invert": false
+    },
+    {
+      "source": {
+        "source": 1,
+        "bit": 11
+      },
+      "outputButton": 11,
+      "invert": false
+    },
+    {
+      "source": {
+        "source": 1,
+        "bit": 12
+      },
+      "outputButton": 12,
+      "invert": false
+    },
+    {
+      "source": {
+        "source": 1,
+        "bit": 13
+      },
+      "outputButton": 13,
+      "invert": false
+    },
+    {
+      "source": {
+        "source": 1,
+        "bit": 14
+      },
+      "outputButton": 14,
+      "invert": false
+    },
+    {
+      "source": {
+        "source": 1,
+        "bit": 15
+      },
+      "outputButton": 15,
+      "invert": false
+    },
+    {
+      "source": {
+        "source": 1,
+        "bit": 16
+      },
+      "outputButton": 16,
+      "invert": false
+    },
+    {
+      "source": {
+        "source": 1,
+        "bit": 17
+      },
+      "outputButton": 17,
+      "invert": false
+    },
+    {
+      "source": {
+        "source": 1,
+        "bit": 18
+      },
+      "outputButton": 18,
+      "invert": false
+    },
+    {
+      "source": {
+        "source": 1,
+        "bit": 19
+      },
+      "outputButton": 19,
+      "invert": false
+    },
+    {
+      "source": {
+        "source": 1,
+        "bit": 20
+      },
+      "outputButton": 20,
+      "invert": false
+    },
+    {
+      "source": {
+        "source": 1,
+        "bit": 21
+      },
+      "outputButton": 21,
+      "invert": false
+    },
+    {
+      "source": {
+        "source": 1,
+        "bit": 22
+      },
+      "outputButton": 22,
+      "invert": false
+    },
+    {
+      "source": {
+        "source": 1,
+        "bit": 23
+      },
+      "outputButton": 23,
+      "invert": false
+    }
+  ],
+  "hatMaps": []
+}

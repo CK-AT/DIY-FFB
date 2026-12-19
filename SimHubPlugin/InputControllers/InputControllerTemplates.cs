@@ -6,7 +6,8 @@ namespace DiyFfb.InputControllers
     /// Built-in example configs for the element editor (Plan 30 §11).
     ///
     /// These are copies of InputController/src/DefaultConfig.cpp
-    /// (defaults::md500_collective / defaults::warthog_grip), not a shared source:
+    /// (defaults::md500_collective / defaults::warthog_grip /
+    /// defaults::warthog_s3_devkitc), not a shared source:
     /// the firmware builds nanopb structs in C++ and the plugin protobuf objects in
     /// C#, and neither can read the other's form at build time. Change both
     /// together. A scratch harness compiles DefaultConfig.cpp natively and compares
@@ -110,6 +111,28 @@ namespace DiyFfb.InputControllers
                     Invert = false,
                 });
             }
+            return c;
+        }
+
+        /// <summary>
+        /// The Warthog grip on an ESP32-S3-DevKitC-1 ("gateway 2"): the firmware's
+        /// first-boot default on that board (defaults::warthog_s3_devkitc). Same
+        /// chain as <see cref="WarthogGrip"/>, but on the wiring the FFB firmware
+        /// read it on (CS 8 / SCK 9 / MISO 10) and with 8-poll debounce: 8 x 4 ms
+        /// ticks is the ~33 ms the FFB firmware's ~100 Hz poll gave with 3 reads.
+        /// Bit n -> button n (the FFB firmware used 24 + n). Identity
+        /// DIY-FFB-HOTAS-Warthog / 0x8231. Also shipped as
+        /// InputController/configs/hotas_warthog_s3_devkitc.json.
+        /// </summary>
+        public static InputControllerConfig WarthogDevkitc()
+        {
+            InputControllerConfig c = WarthogGrip();
+            c.Identity = new InputControllerIdentity { ProductName = "DIY-FFB-HOTAS-Warthog", Pid = 0x8231 };
+            InputControllerShiftRegChain chain = c.ShiftChains[0];
+            chain.Cs = 8;
+            chain.Sck = 9;
+            chain.Miso = 10;
+            chain.DebouncePolls = 8;
             return c;
         }
     }

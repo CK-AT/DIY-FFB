@@ -192,6 +192,113 @@ void test_s3_zero_forbidden_pins() {
     }
 }
 
+// ---- Board policy + built-in config (ESP32-S3-DevKitC-1) --------------------------------
+
+void test_s3_devkitc_allowed_pins() {
+    // Exactly 1, 2, 4..18, 21, 39..42, 47: what InputControllerInfo reports.
+    uint64_t expected = 0;
+    const uint32_t allowed[] = {1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21, 39, 40, 41, 42, 47};
+    for (uint32_t p : allowed) expected |= board::pin_bit(p);
+    TEST_ASSERT_TRUE(board::s3_devkitc::kPolicy.allowed_pins == expected);
+}
+
+void test_s3_devkitc_forbidden_pins() {
+    // USB, strapping, module flash, octal PSRAM (33..37), RGB LED v1.1 (38) and
+    // v1.0 (48), UART0 to the USB-UART bridge (43/44), and the S3's unbonded
+    // and out-of-range numbers.
+    const uint32_t forbidden[] = {0,  3,  19, 20, 22, 25, 26, 27, 28, 29, 30, 31, 32, 33,
+                                  34, 35, 36, 37, 38, 43, 44, 45, 46, 48, 49, 63};
+    for (uint32_t pin : forbidden) {
+        for (int field = 0; field < 3; field++) {
+            defaults::warthog_s3_devkitc(pb_cfg);
+            InputControllerShiftRegChain &c = pb_cfg.shift_chains[0];
+            uint32_t *target = field == 0 ? &c.sck : (field == 1 ? &c.miso : &c.cs);
+            *target = pin;
+            ie::ValidationResult r;
+            TEST_ASSERT_FALSE(codec::validate(pb_cfg, board::s3_devkitc::kPolicy, el, r));
+            TEST_ASSERT_EQUAL_UINT32((uint32_t)ie::Error::PIN_NOT_ALLOWED, (uint32_t)r.error);
+        }
+    }
+    // And a digital pin on the S3-Zero's LED line, which is a free GPIO here.
+    defaults::md500_collective(pb_cfg);
+    pb_cfg.digital_pins[0].pin = 21;
+    ie::ValidationResult r;
+    TEST_ASSERT_TRUE_MESSAGE(codec::validate(pb_cfg, board::s3_devkitc::kPolicy, el, r), r.reason);
+    TEST_ASSERT_FALSE(codec::validate(pb_cfg, board::s3_zero::kPolicy, el, r));
+}
+
+void test_s3_devkitc_warthog_default() {
+    defaults::board_default(board::BuiltinConfig::WARTHOG_S3_DEVKITC, pb_cfg);
+    ie::ValidationResult r;
+    TEST_ASSERT_TRUE_MESSAGE(codec::validate(pb_cfg, board::s3_devkitc::kPolicy, el, r), r.reason);
+    TEST_ASSERT_EQUAL_STRING("DIY-FFB-HOTAS-Warthog", el.identity.product_name);
+    TEST_ASSERT_EQUAL_UINT32(0x8231, el.identity.pid);
+    TEST_ASSERT_EQUAL(1, el.shift_chain_count);
+    const ie::ShiftChainCfg &c = el.shift_chains[0];
+    // Gateway 2's wiring (ESP32/include/Main.h HAS_GRIP_SPI).
+    TEST_ASSERT_EQUAL_UINT32(8, c.cs);
+    TEST_ASSERT_EQUAL_UINT32(9, c.sck);
+    TEST_ASSERT_EQUAL_UINT32(10, c.miso);
+    TEST_ASSERT_EQUAL_UINT32(3, c.bytes);
+    TEST_ASSERT_EQUAL_UINT32(500000, ie::shift_chain_freq_hz(c));
+    TEST_ASSERT_EQUAL_UINT32(0, c.spi_mode);
+    // 8 reads x 4 ms ~ the ~33 ms PCB 13 / gateway 2 debounce.
+    TEST_ASSERT_EQUAL_UINT32(8, ie::shift_chain_debounce_polls(c));
+    TEST_ASSERT_TRUE(c.active_low && c.disconnect_on_all_zero);
+    TEST_ASSERT_EQUAL(24, el.button_map_count);
+    for (uint32_t bit = 0; bit < 24; bit++) {
+        TEST_ASSERT_EQUAL_UINT32(defaults::kWarthogChainId, el.button_maps[bit].source.source);
+        TEST_ASSERT_EQUAL_UINT32(bit, el.button_maps[bit].source.bit);
+        TEST_ASSERT_EQUAL_UINT32(bit, el.button_maps[bit].output_button);
+        TEST_ASSERT_FALSE(el.button_maps[bit].invert);
+    }
+    TEST_ASSERT_EQUAL(0, el.hat_map_count + el.digital_pin_count + el.as5600_count + el.axis_proc_count +
+                             el.threshold_button_count + el.i2c_bus_count);
+
+    // Its identity is the safe-mode identity, and it survives the codec.
+    InputControllerIdentity id;
+    defaults::board_default_identity(board::BuiltinConfig::WARTHOG_S3_DEVKITC, id);
+    TEST_ASSERT_TRUE(codec::same_identity(pb_cfg.identity, id));
+    size_t len = codec::encode_config(pb_cfg, buf, sizeof(buf));
+    TEST_ASSERT_TRUE(len > 0);
+    TEST_ASSERT_TRUE(codec::decode_config(buf, len, pb_cfg2));
+    TEST_ASSERT_TRUE_MESSAGE(codec::validate(pb_cfg2, board::s3_devkitc::kPolicy, el, r), r.reason);
+    TEST_ASSERT_EQUAL_UINT32(8, pb_cfg2.shift_chains[0].debounce_polls);
+}
+
+void test_board_defaults() {
+    // The S3-Zero keeps the MD500 (and its identity and grip migration); the
+    // DevKitC never looks at a `grip` namespace.
+    TEST_ASSERT_TRUE(board::s3_zero::kBuiltinConfig == board::BuiltinConfig::MD500_COLLECTIVE);
+    TEST_ASSERT_TRUE(board::s3_devkitc::kBuiltinConfig == board::BuiltinConfig::WARTHOG_S3_DEVKITC);
+    TEST_ASSERT_TRUE(defaults::board_default_migrates_grip(board::BuiltinConfig::MD500_COLLECTIVE));
+    TEST_ASSERT_FALSE(defaults::board_default_migrates_grip(board::BuiltinConfig::WARTHOG_S3_DEVKITC));
+
+    defaults::board_default(board::BuiltinConfig::MD500_COLLECTIVE, pb_cfg2);
+    size_t a = codec::encode_config(pb_cfg, buf, sizeof(buf));  // setUp: md500_collective
+    static uint8_t buf2[sizeof(buf)];
+    size_t b = codec::encode_config(pb_cfg2, buf2, sizeof(buf2));
+    TEST_ASSERT_EQUAL(a, b);
+    TEST_ASSERT_EQUAL_MEMORY(buf, buf2, a);
+    InputControllerIdentity id;
+    defaults::board_default_identity(board::BuiltinConfig::MD500_COLLECTIVE, id);
+    TEST_ASSERT_TRUE(codec::same_identity(pb_cfg.identity, id));
+
+    // Each board's default validates on its own policy, and the two boards
+    // have distinct .ffbota names (the plugin tells firmware apart by them).
+    ie::ValidationResult r;
+    defaults::board_default(board::s3_zero::kBuiltinConfig, pb_cfg);
+    TEST_ASSERT_TRUE_MESSAGE(codec::validate(pb_cfg, board::s3_zero::kPolicy, el, r), r.reason);
+    defaults::board_default(board::s3_devkitc::kBuiltinConfig, pb_cfg);
+    TEST_ASSERT_TRUE_MESSAGE(codec::validate(pb_cfg, board::s3_devkitc::kPolicy, el, r), r.reason);
+    TEST_ASSERT_TRUE(strcmp(board::s3_zero::kBoardName, board::s3_devkitc::kBoardName) != 0);
+
+    // Without a board define (this native build) the S3-Zero is active.
+    TEST_ASSERT_TRUE(board::kPolicy.allowed_pins == board::s3_zero::kPolicy.allowed_pins);
+    TEST_ASSERT_TRUE(board::kBuiltinConfig == board::BuiltinConfig::MD500_COLLECTIVE);
+    TEST_ASSERT_EQUAL_STRING("DIY-FFB-InputController-S3-Zero", board::kBoardName);
+}
+
 // ---- Wire format -----------------------------------------------------------------------
 
 void test_frame_round_trip_and_crc() {
@@ -487,6 +594,10 @@ int main(int, char **) {
     RUN_TEST(test_warthog_valid_on_s3_zero);
     RUN_TEST(test_warthog_encode_decode_round_trip);
     RUN_TEST(test_shift_chain_forbidden_pins_on_s3_zero);
+    RUN_TEST(test_s3_devkitc_allowed_pins);
+    RUN_TEST(test_s3_devkitc_forbidden_pins);
+    RUN_TEST(test_s3_devkitc_warthog_default);
+    RUN_TEST(test_board_defaults);
     RUN_TEST(test_warthog_equals_grip_reader);
     RUN_TEST(test_shift_chain_equals_grip_reader_all_lengths);
     return UNITY_END();

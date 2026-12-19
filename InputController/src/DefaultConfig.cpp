@@ -126,6 +126,55 @@ void warthog_grip(InputControllerConfig &out) {
     }
 }
 
+void warthog_s3_devkitc(InputControllerConfig &out) {
+    // The S3-Zero example with gateway 2's wiring, identity and debounce.
+    warthog_grip(out);
+
+    strncpy(out.identity.product_name, kWarthogDevkitcProduct, sizeof(out.identity.product_name) - 1);
+    out.identity.pid = kWarthogDevkitcPid;
+
+    InputControllerShiftRegChain &c = out.shift_chains[0];
+    c.cs = kWarthogDevkitcCs;
+    c.sck = kWarthogDevkitcSck;
+    c.miso = kWarthogDevkitcMiso;
+    c.debounce_polls = kWarthogDevkitcDebouncePolls;
+
+    // Buttons stay bit n -> n (joy.cpl 1..24). The FFB firmware put them at
+    // 24 + n (joy.cpl 25..48) because its low buttons belonged to the FFB
+    // functions. The new PID makes Windows see a new joystick anyway, so every
+    // binding has to be redone either way; numbering from 1 costs nothing more.
+}
+
+void board_default(board::BuiltinConfig which, InputControllerConfig &out) {
+    switch (which) {
+        case board::BuiltinConfig::WARTHOG_S3_DEVKITC:
+            warthog_s3_devkitc(out);
+            return;
+        case board::BuiltinConfig::MD500_COLLECTIVE:
+        default:
+            md500_collective(out);
+            return;
+    }
+}
+
+void board_default_identity(board::BuiltinConfig which, InputControllerIdentity &out) {
+    switch (which) {
+        case board::BuiltinConfig::WARTHOG_S3_DEVKITC:
+            out = InputControllerIdentity_init_zero;
+            strncpy(out.product_name, kWarthogDevkitcProduct, sizeof(out.product_name) - 1);
+            out.pid = kWarthogDevkitcPid;
+            return;
+        case board::BuiltinConfig::MD500_COLLECTIVE:
+        default:
+            identity(out);
+            return;
+    }
+}
+
+bool board_default_migrates_grip(board::BuiltinConfig which) {
+    return which == board::BuiltinConfig::MD500_COLLECTIVE;
+}
+
 bool apply_grip_calibration(InputControllerConfig &cfg, int32_t min_abs, int32_t span) {
     // The grip only ever saved span > 0 and min in 0..4095 (it stored the
     // absolute angle mod 4096); anything else is not a calibration it wrote.

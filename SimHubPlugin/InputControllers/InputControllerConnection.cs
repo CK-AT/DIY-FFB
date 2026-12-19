@@ -43,8 +43,14 @@ namespace DiyFfb.InputControllers
         private const int StreamKeepAliveMs = 2000;
         // How long one RenewStreamLease() keeps the stream wanted. The UI renews every
         // refresh tick while the live view is on screen, so this only bounds how long
-        // a vanished UI keeps the device streaming.
-        private const int StreamLeaseMs = 1500;
+        // a vanished UI keeps the device streaming; hiding the tab or switching device
+        // stops the stream explicitly (StopStream). It was 1.5 s, so a UI-thread stall
+        // longer than that would expire the lease, send STOP_STREAM and freeze the live
+        // view until the next tick restarted it. 6 s rides out such stalls; the
+        // firmware's own 5 s keep-alive timeout still ends a stream whose host is gone.
+        // (Not the cause of the 2026-12-19 gaps -- that was a millis() wrap in the
+        // firmware, fixed in 0.2.8 -- but a lease shorter than UI hiccups is fragile.)
+        private const int StreamLeaseMs = 6000;
         // While idle, an occasional GET_INFO: a write to a handle whose device has
         // gone (a reboot that kept the COM number) fails, and the manager reopens.
         private const int IdlePingMs = 10000;
@@ -70,6 +76,7 @@ namespace DiyFfb.InputControllers
         private bool streaming;
         private long streamLeaseUntilTicks;
         private long lastKeepAliveTicks;
+        private long lateKeepAliveMs;
         private long lastTrafficTicks;
         private long closeAtTicks;
         private long restartSinceTicks;
@@ -146,6 +153,22 @@ namespace DiyFfb.InputControllers
 
         /// <summary>The newest state sample since the last call, or null (latest-value slot).</summary>
         public InputControllerState TakeState() => Interlocked.Exchange(ref pendingState, null);
+
+        /// <summary>Adds a line to this controller's log (UI diagnostics, any thread).</summary>
+        public void Note(string text) => AddLog(text);
+
+        /// <summary>
+        /// Link counters of the open port (frames decoded OK, CRC/decode errors,
+        /// oversize, dropped by the queue) -- tells "frames arrive damaged" from "no
+        /// frames sent" when the live view stalls. Null when no port is open.
+        /// </summary>
+        public string LinkStats()
+        {
+            ProtobufSerial<InputControllerMessage> p;
+            lock (sync) p = port;
+            if (p == null) return null;
+            return $"frames ok {p.FramesOk}, crc/decode errors {p.CrcErrors}, oversize {p.OversizeFrames}, dropped {p.DroppedFrames}";
+        }
 
         /// <summary>Log lines with a sequence number above <paramref name="afterSeq"/>; advances it.</summary>
         public List<string> GetLogSince(ref long afterSeq)
@@ -347,6 +370,10 @@ namespace DiyFfb.InputControllers
                     }
                     else if (now - lastKeepAliveTicks >= TimeSpan.TicksPerMillisecond * StreamKeepAliveMs)
                     {
+                        // Diagnostics: a keep-alive this late means Service() itself
+                        // didn't run (timer starved); the firmware stops at 5 s.
+                        long lateMs = (now - lastKeepAliveTicks) / TimeSpan.TicksPerMillisecond;
+                        if (lateMs > 3500) lateKeepAliveMs = lateMs;
                         lastKeepAliveTicks = now;
                         sendKeepAlive = true;
                     }
@@ -369,6 +396,11 @@ namespace DiyFfb.InputControllers
                 SendCommand(InputControllerCommandType.InputControllerCommandGetInfo);
             }
             if (sendStop) SendCommand(InputControllerCommandType.InputControllerCommandStopStream);
+            if (lateKeepAliveMs > 0)
+            {
+                AddLog($"keep-alive sent {lateKeepAliveMs} ms after the previous one (plugin timer stalled)");
+                lateKeepAliveMs = 0;
+            }
             if (sendKeepAlive) SendCommand(InputControllerCommandType.InputControllerCommandStartStream);
             if (sendPing) SendCommand(InputControllerCommandType.InputControllerCommandGetInfo);
         }

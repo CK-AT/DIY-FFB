@@ -171,6 +171,8 @@ namespace ProtbufTest
         /// <summary>Frames dropped because the consumer fell behind the queue limit.</summary>
         public long DroppedFrames { get { return Interlocked.Read(ref _dropped_frames); } }
         public long CrcErrors { get { lock (_decode_lock) return _decoder.CrcErrors + _decoder.DecodeErrors; } }
+        public long FramesOk { get { lock (_decode_lock) return _decoder.FramesOk; } }
+        public long OversizeFrames { get { lock (_decode_lock) return _decoder.OversizeFrames; } }
 
         protected override void OnPortOpened()
         {

@@ -309,6 +309,11 @@ namespace DiyFfb.InputControllers
             LoadTemplate(InputControllerTemplates.WarthogGrip(), "the Warthog example");
         }
 
+        private void btn_template_warthog_devkitc_Click(object sender, RoutedEventArgs e)
+        {
+            LoadTemplate(InputControllerTemplates.WarthogDevkitc(), "the Warthog (DevKitC) example");
+        }
+
         private void btn_template_empty_Click(object sender, RoutedEventArgs e)
         {
             if (!ConfirmDiscard("Starting empty"))
@@ -439,6 +444,7 @@ namespace DiyFfb.InputControllers
             bool editable = connection != null;
             btn_template_md500.IsEnabled = editable;
             btn_template_warthog.IsEnabled = editable;
+            btn_template_warthog_devkitc.IsEnabled = editable;
             btn_template_empty.IsEnabled = editable;
 
             if (connection == null)

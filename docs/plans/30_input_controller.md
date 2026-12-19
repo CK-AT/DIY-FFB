@@ -417,6 +417,17 @@ Ship these as JSON in the plugin and one compiled-in default in the firmware:
     live view, replace those button maps with HatMaps;
   - identity `DIY-FFB-Grip-Warthog` / `0x8231`.
 
+- **Warthog HOTAS grip on the ESP32-S3-DevKitC-1** (`defaults::warthog_s3_devkitc()`,
+  §13.6; **the first-boot default of the `input-controller-s3-devkitc` env**,
+  also `InputController/configs/hotas_warthog_s3_devkitc.json` and the editor's
+  *Warthog (DevKitC)* button):
+  - the same chain on the old gateway-2 wiring **CS 8 / SCK 9 / MISO 10**,
+    with **`debounce_polls = 8`** (≈ 33 ms at the 4 ms tick, the time constant
+    the grip was used with, §13.2);
+  - bit *n* → button *n* (the FFB firmware used 24 + *n*); no HatMaps;
+  - identity `DIY-FFB-HOTAS-Warthog` / `0x8231` (same PID as the S3-Zero
+    example: same device role, only one exists).
+
 ## 12. Open questions
 
 - ~~**Exact 8-axis set** exposed by Joystick_ESP32S2 (§4).~~ Answered in
@@ -428,8 +439,11 @@ Ship these as JSON in the plugin and one compiled-in default in the firmware:
   not a bit map, and PCB 13 maps all 24 bits as plain buttons. Read them with
   the plugin's live view (phase 3: `InputControllerState.shift_chain_bits`) or
   in `joy.cpl` with the phase-2 Warthog config, then add the HatMaps to §11.
-- **Does the HOTAS stay on PCB 13 once a dedicated controller exists?** If so,
-  phase 5 is worth doing; otherwise `GripReader` can be retired.
+- ~~**Does the HOTAS stay on PCB 13 once a dedicated controller exists?**~~
+  Answered 2026-12-19: the HOTAS was never on PCB 13 but on "gateway 2", a bare
+  ESP32-S3-DevKitC-1 with only the grip's SPI wired. That board now runs the
+  InputController (§13.6), so phase 5 is dropped and `GripReader` can be
+  retired.
 
 ## 13. Phasing
 
@@ -440,7 +454,7 @@ Ship these as JSON in the plugin and one compiled-in default in the firmware:
 | **2** ✅ | ShiftRegChain (port of `GripReader`) + Warthog config on a dedicated S3-Zero | all 24 bits and both hats correct in `joy.cpl`; disconnecting the grip releases all buttons. **Done 2026-12-17, compile + native tests only; hardware test deferred to the end of the plan.** Hats not mapped yet (§12). Deviations: §13.2 |
 | **3** ✅ | Plugin: scanner range + serial tracking, `InputControllerConnection`, minimal tab (info, identity, JSON import/export, live view, calibration commands), backups | change PID + name from the plugin → device re-enumerates, plugin finds it again by serial, config intact. **Done 2026-12-17, build only** (plus a scratch harness: max-size config frame and JSON round trips, CfgMgr serial lookup on other USB devices); hardware test deferred to the end of the plan. Deviations: §13.3 |
 | **4** ✅ | Full element editor UI with pin/conflict checks | build the MD500 config from scratch in the UI without touching JSON. **Done 2026-12-17, build only** (plus scratch harnesses: client validation diffed against the firmware validator, templates against `DefaultConfig.cpp`, and the MD500-from-scratch clicks replayed on the real control); hardware test deferred to the end of the plan. Deviations: §13.4 |
-| **5** (opt.) | FFB gateway links `InputElements` in place of `HAS_GRIP_SPI`; FFB proto imports the input config (§10.1) | PCB 13 HOTAS unchanged in behaviour, now configured from the plugin |
+| ~~**5** (opt.)~~ **replaced** | ~~FFB gateway links `InputElements` in place of `HAS_GRIP_SPI`; FFB proto imports the input config (§10.1)~~ → the InputController runs on the HOTAS gateway's ESP32-S3-DevKitC-1 instead (user decision 2026-12-19) | **Done 2026-12-19, compile + native tests + plugin build only.** §13.6 |
 | **later** | ADC, encoders, toggle/pulse, shift layers, more sensors, I2C mux | — |
 
 ### 13.1 Phase 1 notes and deviations
@@ -711,6 +725,88 @@ Where the implementation differs from or adds to the text above:
   `enableReboot(false)`; FFB ports stay DTR-only). Safety net: no Info 3 s after
   open → GET_INFO again; 6 s → "No answer from controller, reopening COMx",
   reopens backed off 2 → 30 s.
+
+### 13.6 Phase 5 replaced: InputController on the HOTAS DevKitC (firmware 0.2.6, 2026-12-19)
+
+- **Decision (user, 2026-12-19):** the Warthog grip was read by "gateway 2", a
+  bare ESP32-S3-DevKitC-1 with only the grip's SPI wired (old FFB env
+  `esp32s3usbotg-ck-at`, removed in 0d2deaef; `303B:8212`), not by PCB 13.
+  Instead of linking `InputElements` into the FFB gateway (phase 5), that
+  board runs the InputController. Nothing in the FFB firmware or its proto
+  changes. The FFB firmware's `HAS_GRIP_SPI` / `GripReader` and the
+  grip-button block in `CommManager::update_joystick_state` stay for now and
+  can be removed later.
+- **Env `input-controller-s3-devkitc`:** `board = esp32-s3-devkitc-1` (N8
+  profile: 8 MB QIO, `default_8MB.csv`, the same layout the old env had),
+  240 MHz, project variant `variants/s3_devkitc` (stock `esp32s3` with
+  `USB_VID/PID` guarded), the same USB flags as the S3-Zero
+  (`ARDUINO_USB_MODE=0`, `CDC_ON_BOOT=0`, composite via DiyUsb), default
+  identity `DIY-FFB-HOTAS-Warthog` / `0x8231`, `.ffbota` board
+  `DIY-FFB-InputController-S3-DevKitC`, not published. Shared settings moved
+  to a `[controller]` section both envs extend; `input-controller-s3-zero`
+  stays the default env and builds as before.
+- **Board selection:** `include/Board.h` now has one namespace per board
+  (`board::s3_zero`, `board::s3_devkitc`): name, allowed pins, built-in config.
+  `-DINPUT_CONTROLLER_BOARD_S3_DEVKITC` picks the active one; without it (and
+  in the native tests) it is the S3-Zero. Main uses
+  `defaults::board_default()` / `board_default_identity()` for first boot,
+  *clear config* and safe mode. The `grip` calibration migration only runs
+  where the default is the MD500 (`board_default_migrates_grip()`).
+- **DevKitC pin policy:** allowed 1, 2, 4–18, 21, 39–42, 47. Refused besides
+  USB 19/20 and strapping 0/3/45/46: flash 26–32, **33–37** (octal PSRAM on
+  the R8 modules; the board can't tell which module it has), the RGB LED on
+  **both** 48 (DevKitC-1 v1.0, the stock variant's `PIN_RGB_LED`) and 38
+  (v1.1), and UART0 43/44 (the on-board USB-UART bridge drives RX).
+- **Plugin:** the USB Flash dialog takes any `DIY-FFB-InputController-*`
+  board name (plus the legacy `DIY-FFB-Grip-S3-Zero`) as controller firmware.
+  Flashing it onto a gateway port asks for confirmation with a text about
+  converting the board, and never runs the "then update the axes" step.
+  Template *Warthog (DevKitC)* in the element editor.
+- **Version:** both envs share `InputController/version`; the shared
+  `versioning_pre.py` bumps on a build that follows a successful one, so the
+  second env of a back-to-back pair gets the next patch unless `version` is
+  touched in between (README).
+- **Tests:** native — the DevKitC allow list exactly, every forbidden pin on
+  each chain pin, the HOTAS default on the DevKitC policy (wiring, 8 polls,
+  24 maps, identity = safe-mode identity, codec round trip), board defaults
+  per board. Scratch C# harness: the JSON file parses with the plugin's
+  `JsonParser.Default`, equals the template, and passes
+  `InputControllerConfigValidator` on the DevKitC's allowed pins.
+- **Hardware checks left:** flash gateway 2 from the plugin (gateway → controller
+  conversion), all 24 bits in `joy.cpl` at the new numbers, unplug releases
+  everything, the hat bits (§12).
+
+### 13.7 Live-view gaps fixed; diagnostics; per-board flash check (firmware 0.2.8, 2026-12-19)
+
+- **Symptom (hardware, HOTAS DevKitC on 0.2.6):** the live view froze for 2–5 s
+  every few seconds (buttons stuck "pressed", uptime halted), HID unaffected.
+  Plugin link counters showed **no frames and no CRC errors** during the gaps:
+  the controller had stopped streaming.
+- **Cause:** `loop()` took `now = millis()` at its top, then `frame_link.poll()`
+  handled a `START_STREAM` keep-alive that stamped `stream_keepalive_ms =
+  millis()`. When the millisecond ticked over in between, `now - stamp` wrapped
+  to 4294967295 > 5000 and **the keep-alive itself stopped the stream** until
+  the next one 2–3 s later. Proven by the 0.2.7 diagnostic log
+  ("stream stopped: no keep-alive for 4294967295 ms"). Fix in 0.2.8: the age is
+  computed from a fresh `millis()` after the poll.
+- **Kept diagnostics** (low volume; they found this bug):
+  - firmware log lines: stream started (with the previous keep-alive's age),
+    stream stopped (by host / keep-alive timeout), USB TX frames cut / not sent;
+  - plugin: "no data for X s" in the live status, a per-gap log line with the
+    port's link counters (frames ok, CRC/decode, oversize, dropped), "UI stalled",
+    "keep-alive late", "device scan took X ms"; the log wraps and has **Copy log**.
+- **Robustness changes made while hunting** (not the cause, kept): the device
+  scan runs on its own task so keep-alives never wait for WMI; the stream lease
+  is 6 s (was 1.5 s) so UI hiccups can't stop the stream.
+- **Plugin layout:** element rows dock the remove button right (no wrapping onto
+  its own line); the `bit` picker is 72 px.
+- **USB Flash dialog:** controller firmware is now checked per board: the board
+  name the running controller reports (`InputControllerInfo.board`) must match
+  the package's (`DIY-FFB-Grip-S3-Zero` ≡ `…-InputController-S3-Zero`); a
+  mismatch asks for confirmation, an unknown board is noted in the flash log.
+  A ROM-level flash-size check (4 MB S3-Zero vs 8 MB DevKitC) is not done.
+- **Lesson:** never compare a loop-start timestamp against one taken later in the
+  same iteration with unsigned subtraction.
 
 ## 14. Risks / notes
 

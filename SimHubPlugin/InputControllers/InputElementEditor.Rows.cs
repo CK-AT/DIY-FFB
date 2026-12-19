@@ -438,6 +438,9 @@ namespace DiyFfb.InputControllers
             public int Index;
             public StackPanel Lines;
             public WrapPanel Fields;
+            // First line: [fields ... (wrap)] [x]. The remove button is docked right so
+            // it keeps its own column instead of wrapping onto a line of its own.
+            public DockPanel Header;
             public InputElementEditor Owner;
 
             /// <summary>Field path in the firmware's spelling ("digital_pins[2].pin").</summary>
@@ -476,7 +479,9 @@ namespace DiyFfb.InputControllers
         private Row NewRow(StackPanel rows, string list, int index, string title)
         {
             var lines = new StackPanel();
+            var header = new DockPanel { LastChildFill = true };
             var fields = new WrapPanel();
+            header.Children.Add(fields);
             fields.Children.Add(new TextBlock
             {
                 Text = title,
@@ -485,7 +490,7 @@ namespace DiyFfb.InputControllers
                 Foreground = Brushes.White,
                 VerticalAlignment = VerticalAlignment.Center,
             });
-            lines.Children.Add(fields);
+            lines.Children.Add(header);
             rows.Children.Add(new Border
             {
                 Background = RowBrush,
@@ -494,7 +499,7 @@ namespace DiyFfb.InputControllers
                 Margin = new Thickness(0, 1, 0, 1),
                 Child = lines,
             });
-            return new Row { Key = $"{list}[{index}]", List = list, Index = index, Lines = lines, Fields = fields, Owner = this };
+            return new Row { Key = $"{list}[{index}]", List = list, Index = index, Lines = lines, Fields = fields, Header = header, Owner = this };
         }
 
         private void Finish(Row r, Action remove, bool live)
@@ -520,7 +525,10 @@ namespace DiyFfb.InputControllers
                 remove();
                 Rebuild();
             };
-            r.Fields.Children.Add(removeButton);
+            // Docked right in the first line (must precede the fill child).
+            removeButton.Margin = new Thickness(4, 0, 0, 0);
+            DockPanel.SetDock(removeButton, Dock.Right);
+            r.Header.Children.Insert(0, removeButton);
 
             var error = new TextBlock { Foreground = ErrorBrush, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed, Margin = new Thickness(74, 0, 0, 1) };
             r.Lines.Children.Add(error);
@@ -702,7 +710,7 @@ namespace DiyFfb.InputControllers
             {
                 InputControllerChannelRef cur = get();
                 if (cur != null) cur.Bit = (uint)v;
-            }, 56);
+            }, 72);  // fits "bit 23"; 56 cut two-digit bits off
             // Runs before the Combo's own select-refresh (registered after this
             // one), so the list is current when the selection is set.
             refreshers.Insert(refreshers.Count - 1, () =>
