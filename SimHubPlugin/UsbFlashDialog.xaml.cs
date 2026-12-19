@@ -56,6 +56,23 @@ namespace DiyFfb
             List<UsbPort> ports = UsbDeviceScanner.GetPorts(forceRefresh: true).ToList();
             ComboBox_Device.ItemsSource = ports;
 
+            // After a flash attempt the board may have re-enumerated (new COM, or in
+            // the ROM). Stay with THAT board -- never fall back to another device:
+            // a failed controller flash used to jump to "Gateway 1" with "then update
+            // the axes" ticked, one click away from flashing the wrong board.
+            if (lastTarget != null && !ports.Any(p => p.Com == selected))
+            {
+                UsbPort same =
+                    ports.FirstOrDefault(p => lastTarget.UsbSerial != null && p.UsbSerial == lastTarget.UsbSerial)
+                    ?? ports.FirstOrDefault(p => p.Role == UsbPortRole.EspRom);
+                ComboBox_Device.SelectedItem = same;
+                if (same == null)
+                {
+                    Log($"{lastTarget.Label} isn't connected now. Unplug and replug its USB, then pick it again.");
+                }
+                return;
+            }
+
             // Keep the user's pick; otherwise prefer the gateway, then any DIY-FFB
             // device, then a board already sitting in the bootloader.
             UsbPort pick =
@@ -256,6 +273,7 @@ namespace DiyFfb
 
             string board = useLocal ? localPackage.Board : published.Board;
             boardCheckNote = null;  // a previous, cancelled attempt's note
+            lastTarget = port;
             string mismatch = BoardMismatch(port, board);
             if (mismatch != null && !Confirm(mismatch + "\n\nFlash it anyway?"))
             {
@@ -348,6 +366,8 @@ namespace DiyFfb
         private const string ControllerBoardPrefix = "DIY-FFB-InputController-";
         private const string LegacyGripBoard = "DIY-FFB-Grip-S3-Zero";
         private string boardCheckNote;
+        // The device the last Flash() targeted, to stay with it across re-enumeration.
+        private UsbPort lastTarget;
         private IReadOnlyList<PublishedFirmware> publishedBoards;
 
         /// <summary>

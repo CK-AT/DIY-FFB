@@ -198,6 +198,21 @@ namespace DiyFfb.Flasher
         /// Writes <paramref name="data"/> at <paramref name="offset"/> (sector-aligned)
         /// using compressed transfer, then verifies the flash MD5.
         /// </summary>
+        // Largest region one FLASH_DEFL_BEGIN erases. The ROM erases the whole
+        // announced region up front and is deaf for that long; for a ~450 KB app
+        // that is seconds. On an ESP32-S3-DevKitC the USB-Serial/JTAG link dropped
+        // (ERROR_GEN_FAILURE) right at that erase, leaving the app erased and the
+        // board reachable only over its UART (2026-12-19). Chunking makes each
+        // erase short, like esptool's stub erasing as it writes. Multiple of the
+        // 64 KB flash block, so the ROM can still use block erases.
+        public const int EraseChunkSize = 0x10000;
+
+        /// <summary>
+        /// Writes <paramref name="data"/> at <paramref name="offset"/> (sector-aligned)
+        /// in <see cref="EraseChunkSize"/> pieces, each its own compressed
+        /// FLASH_DEFL_BEGIN (the ROM restarts its inflater per begin), then verifies
+        /// the whole region by MD5. <paramref name="progress"/> gets (bytes done, total bytes).
+        /// </summary>
         public void WriteFlash(uint offset, byte[] data, Action<int, int> progress = null)
         {
             if (offset % FlashSectorSize != 0)
@@ -205,16 +220,36 @@ namespace DiyFfb.Flasher
                 throw new ArgumentException($"Offset 0x{offset:X} is not sector-aligned.");
             }
 
+            for (int start = 0; start < data.Length; start += EraseChunkSize)
+            {
+                int len = Math.Min(EraseChunkSize, data.Length - start);
+                var chunk = new byte[len];
+                Buffer.BlockCopy(data, start, chunk, 0, len);
+                int chunkStart = start;
+                WriteChunk(offset + (uint)start, chunk, bytes => progress?.Invoke(chunkStart + bytes, data.Length));
+            }
+
+            string expected = Md5Hex(data);
+            string actual = FlashMd5(offset, (uint)data.Length);
+            if (!string.Equals(expected, actual, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new EspRomException($"Verify failed at 0x{offset:X}: flash MD5 {actual}, expected {expected}.");
+            }
+        }
+
+        private void WriteChunk(uint offset, byte[] data, Action<int> progressBytes)
+        {
             byte[] compressed = ZlibCompress(data);
             int numBlocks = (compressed.Length + FlashWriteSize - 1) / FlashWriteSize;
             int eraseBlocks = (data.Length + FlashWriteSize - 1) / FlashWriteSize;
             uint writeSize = (uint)(eraseBlocks * FlashWriteSize);  // ROM wants it rounded up
 
-            // ROM erases the whole region up front, so this one can take a while.
+            // ROM erases the whole (chunk) region up front.
             CheckCommand("begin compressed flash write", OpFlashDeflBegin,
                 Pack(writeSize, (uint)numBlocks, FlashWriteSize, offset, 0),
                 0, 0, TimeoutPerMb(EraseWriteSecondsPerMb, writeSize));
 
+            int written = 0;
             using (var inflater = new BlockInflater())
             {
                 for (int seq = 0; seq < numBlocks; seq++)
@@ -244,17 +279,11 @@ namespace DiyFfb.Flasher
                         {
                         }
                     }
-                    progress?.Invoke(seq + 1, numBlocks);
+                    written = Math.Min(data.Length, written + uncompressed);
+                    progressBytes?.Invoke(written);
                 }
             }
             // No FLASH_DEFL_END: on the ROM it leaves the loader (esptool skips it too).
-
-            string expected = Md5Hex(data);
-            string actual = FlashMd5(offset, (uint)data.Length);
-            if (!string.Equals(expected, actual, StringComparison.OrdinalIgnoreCase))
-            {
-                throw new EspRomException($"Verify failed at 0x{offset:X}: flash MD5 {actual}, expected {expected}.");
-            }
         }
 
         public string FlashMd5(uint offset, uint size)

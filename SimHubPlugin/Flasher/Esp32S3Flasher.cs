@@ -44,6 +44,9 @@ namespace DiyFfb.Flasher
         private enum Transport { UsbJtag, UsbOtg, Uart }
 
         private readonly Action<string> log;
+        // Set once the first segment write begins in any attempt of a Flash() run;
+        // decides the give-up hint (the app may be erased from then on).
+        private bool writeBegun;
 
         /// <summary>(bytes done, bytes total) across all segments.</summary>
         public Action<long, long> Progress { get; set; }
@@ -90,6 +93,7 @@ namespace DiyFfb.Flasher
         private string Run(string portName, uint flashSize, FlashOptions options, IReadOnlyList<FlashSegment> segments,
                            FlashSegment preserve)
         {
+            writeBegun = false;
             UsbPort target = FindPort(p => string.Equals(p.Com, portName, StringComparison.OrdinalIgnoreCase));
             if (target == null)
             {
@@ -109,8 +113,18 @@ namespace DiyFfb.Flasher
                 {
                     if (lastAttempt)
                     {
+                        // Seen on an ESP32-S3-DevKitC (2026-12-19): the USB-Serial/JTAG
+                        // link occasionally wedges mid-write (ERROR_GEN_FAILURE, then only
+                        // semaphore timeouts). A replug resets the link; the USB-Serial/
+                        // JTAG hardware then resets the chip into the ROM by itself, even
+                        // if the app is half written, so flashing again over USB works.
+                        string hint = writeBegun
+                            ? " The USB link stopped responding during writing. Unplug and replug the board's USB, " +
+                              "then flash again (the board's firmware may be incomplete until then). If it doesn't " +
+                              "show up after replugging, connect its USB-UART port (CH343 / CP210x) and flash through that."
+                            : " Hold BOOT, tap RST or replug the board, and flash again.";
                         throw new EspRomConnectionException(
-                            $"{ex.Message} Gave up after {Attempts} attempts. Hold BOOT, tap RST or replug the board, and flash again.");
+                            $"{ex.Message} Gave up after {Attempts} attempts.{hint}");
                     }
                     log($"Attempt {attempt} failed: {ex.Message} Retrying...");
                     Thread.Sleep(RetryBackoffMs);
@@ -192,6 +206,7 @@ namespace DiyFfb.Flasher
                     log($"NVS 0x{preserve.Offset:X}+0x{preserve.Data.Length:X} MD5 before: {nvsBaseline}");
                 }
 
+                writeBegun = true;  // from here on the old app may be gone
                 long total = segments.Sum(s => (long)s.Data.Length);
                 long done = 0;
                 foreach (FlashSegment segment in segments)
