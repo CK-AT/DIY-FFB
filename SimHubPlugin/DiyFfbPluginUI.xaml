@@ -1110,7 +1110,7 @@
                             <Line X1="2" Y1="3" X2="808" Y2="3" Stroke="{DynamicResource AccentColorBrush}" StrokeThickness="2" StrokeEndLineCap="Round" StrokeStartLineCap="Round" />
                         </Canvas>
                         <TextBlock Text="INPUT CONTROLLERS" FontFamily="Arial Black" FontSize="20" Foreground="White" Margin="4,0,0,4"/>
-                        <ic:InputControllersControl x:Name="uc_input_controllers"/>
+                        <ic:InputControllersControl x:Name="uc_input_controllers" Height="939"/>
                     </StackPanel>
                 </Border>
             </TabItem>

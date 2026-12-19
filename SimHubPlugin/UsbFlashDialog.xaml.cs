@@ -111,6 +111,42 @@ namespace DiyFfb
             }
             bool gateway = (ComboBox_Device.SelectedItem as UsbPort)?.Role == UsbPortRole.Gateway;
             CheckBox_ThenAxes.Visibility = gateway && updateAxesFromGateway != null ? Visibility.Visible : Visibility.Collapsed;
+            PreselectPublished();
+        }
+
+        /// <summary>
+        /// Board whose published package fits the selected device: for an input
+        /// controller the board it reports itself (S3-Zero, DevKitC, ...), else the
+        /// board the FFB devices report. Null when unknown.
+        /// </summary>
+        private string PreferredBoard(UsbPort port)
+        {
+            if (port?.Role == UsbPortRole.InputController)
+            {
+                string running = RunningControllerBoard(port);
+                // The legacy grip name is published under the InputController name.
+                return running != null && string.Equals(running, LegacyGripBoard, StringComparison.OrdinalIgnoreCase)
+                    ? ControllerBoardPrefix + "S3-Zero" : running;
+            }
+            return reportedBoard;
+        }
+
+        /// <summary>Selects the published package matching the selected device's board, if listed.</summary>
+        private void PreselectPublished()
+        {
+            if (publishedBoards == null || ComboBox_Published == null) return;
+            string board = PreferredBoard(ComboBox_Device.SelectedItem as UsbPort);
+            PublishedFirmware match = board == null ? null
+                : publishedBoards.FirstOrDefault(b => SameControllerBoard(b.Board, board));
+            if (match != null)
+            {
+                ComboBox_Published.SelectedItem = match;
+            }
+            else if (ComboBox_Published.SelectedItem == null && publishedBoards.Count == 1)
+            {
+                ComboBox_Published.SelectedItem = publishedBoards[0];
+            }
+            UpdatePackageText();
         }
 
         // ----------------------------------------------------------- firmware
@@ -122,12 +158,12 @@ namespace DiyFfb
             try
             {
                 IReadOnlyList<PublishedFirmware> boards = await Task.Run(() => PublishedFirmware.List(infoUrl));
+                publishedBoards = boards;
                 ComboBox_Published.ItemsSource = boards;
-                ComboBox_Published.SelectedItem =
-                    boards.FirstOrDefault(b => string.Equals(b.Board, reportedBoard, StringComparison.OrdinalIgnoreCase))
-                    ?? (boards.Count == 1 ? boards[0] : null);
                 ComboBox_Published.IsEnabled = boards.Count > 0;
-                UpdatePackageText();
+                // update_info.json now lists FFB and input controller images: pick the
+                // one for the selected device (again on every device change).
+                PreselectPublished();
             }
             catch (Exception ex)
             {
@@ -312,6 +348,7 @@ namespace DiyFfb
         private const string ControllerBoardPrefix = "DIY-FFB-InputController-";
         private const string LegacyGripBoard = "DIY-FFB-Grip-S3-Zero";
         private string boardCheckNote;
+        private IReadOnlyList<PublishedFirmware> publishedBoards;
 
         /// <summary>
         /// Board name the running input controller on <paramref name="port"/> reported

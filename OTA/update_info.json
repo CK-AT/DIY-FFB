@@ -5,6 +5,18 @@
       "MD5": "4c9d4db2882e91bc0bdbfad34cb40fe2",
       "URL": "https://raw.githubusercontent.com/CK-AT/DIY-FFB/refs/heads/ck_grip/OTA/firmware_a6-ffb-v10-ck-at.bin",
       "Version": "0.4.12"
+    },
+    {
+      "Board": "DIY-FFB-InputController-S3-Zero",
+      "MD5": "09429c73d14d75579daf6a27ff9fe25f",
+      "URL": "https://raw.githubusercontent.com/CK-AT/DIY-FFB/refs/heads/ck_grip/OTA/firmware_input-controller-s3-zero.bin",
+      "Version": "0.2.8"
+    },
+    {
+      "Board": "DIY-FFB-InputController-S3-DevKitC",
+      "MD5": "49cc6a1e11960ea918bfbbe35ebc2c5e",
+      "URL": "https://raw.githubusercontent.com/CK-AT/DIY-FFB/refs/heads/ck_grip/OTA/firmware_input-controller-s3-devkitc.bin",
+      "Version": "0.2.8"
     }
   ]
 }
