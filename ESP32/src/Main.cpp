@@ -258,6 +258,9 @@ IFunction *on_config_update(IFunction *active_function, const FunctionConfig *fu
     }
     apply_oscillation_guard_config(axis_cfg);
     sim.set_min_damping(axis_cfg ? max(axis_cfg->min_damping, 0.0f) : 0.0f);
+    // 0 = default (150 mm/s, 300 ms), see Sim::set_transition_params.
+    sim.set_transition_params(axis_cfg ? (float)axis_cfg->transition_v_max : 0.0f,
+                              axis_cfg ? (float)axis_cfg->transition_ramp_ms : 0.0f);
 
     if (active_function) {
         active_function->disable();
@@ -288,13 +291,23 @@ IFunction *on_config_update(IFunction *active_function, const FunctionConfig *fu
     static_balancer.update_config(static_balance_cfg, static_balance_tuning);
     if (active_function) {
         float x_curr;
-        comm_manager.get_position(comm_manager.get_axis_id(), x_curr);
+        if (comm_manager.get_position(comm_manager.get_axis_id(), x_curr)) {
+            sim.sync_position(x_curr);
+        }
         friction.set_f(max(function_cfg->friction, 0.0f));
         sim.set_m(max(function_cfg->simulated_mass, 0.05f));
-        sim.set_x_min(x_curr, true);
-        sim.set_x_max(x_curr, true);
+        // The new function's elements may differ completely from the old
+        // one's (springs, forces, rest points) and would otherwise throw the
+        // plunger around. This used to clamp the limits to the current
+        // position and let them open at the 20 mm/s limit slew -- safe, but a
+        // 200 mm collective took ~10 s to reach its new rest. Now the new
+        // limits go straight in as targets and Sim caps the plunger speed
+        // (soft-started from the current speed) until it has settled. This
+        // runs under the config semaphore, so the physics task sees the new
+        // elements, limits and transition request together.
         sim.set_x_min(active_function->get_x_contact_point_min());
         sim.set_x_max(active_function->get_x_contact_point_max());
+        sim.start_transition();
         comm_manager.update_position_limits(sim.get_x_min(), sim.get_x_max());
         comm_manager.update_function_id(function_cfg->base.function_id);
         active_function->enable();

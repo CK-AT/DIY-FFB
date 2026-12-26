@@ -210,6 +210,14 @@
                                         <Label Content="Min damping (N*s/mm):" FontSize="10" Width="140" VerticalContentAlignment="Center" Padding="0,0,5,0" ToolTip="Axis-level safety damping floor. Applied unconditionally by Sim regardless of which function is active or what frames are flowing. 0 = no floor."/>
                                         <TextBox x:Name="TextMinDamping" Width="80" Height="20" FontSize="10" FontFamily="Arial" BorderThickness="0,0,0,0" Background="#00252525" Foreground="White" VerticalContentAlignment="Center" HorizontalContentAlignment="Center" TextChanged="MinDamping_TextChanged" LostFocus="MinDamping_LostFocus" ToolTip="Axis-level safety damping floor in (N*s)/mm. Applied unconditionally by Sim. 0 = no floor."/>
                                     </StackPanel>
+                                    <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                                        <Label Content="Transition max speed (mm/s):" FontSize="10" Width="140" VerticalContentAlignment="Center" Padding="0,0,5,0" ToolTip="Function-change transition: after a function/config change the plunger speed is capped while the new function settles. This is the cap in mm/s (default 150). Axis-level setting."/>
+                                        <TextBox x:Name="TextTransitionVMax" Width="80" Height="20" FontSize="10" FontFamily="Arial" BorderThickness="0,0,0,0" Background="#00252525" Foreground="White" VerticalContentAlignment="Center" HorizontalContentAlignment="Center" TextChanged="Transition_TextChanged" LostFocus="Transition_LostFocus" ToolTip="Function-change transition: after a function/config change the plunger speed is capped while the new function settles. This is the cap in mm/s (default 150). Axis-level setting."/>
+                                    </StackPanel>
+                                    <StackPanel Orientation="Horizontal" Margin="0,2,0,0">
+                                        <Label Content="Transition ramp (ms):" FontSize="10" Width="140" VerticalContentAlignment="Center" Padding="0,0,5,0" ToolTip="Function-change transition: time for the speed cap to ramp up from standstill to the max speed (default 300 ms). Axis-level setting."/>
+                                        <TextBox x:Name="TextTransitionRampMs" Width="80" Height="20" FontSize="10" FontFamily="Arial" BorderThickness="0,0,0,0" Background="#00252525" Foreground="White" VerticalContentAlignment="Center" HorizontalContentAlignment="Center" TextChanged="Transition_TextChanged" LostFocus="Transition_LostFocus" ToolTip="Function-change transition: time for the speed cap to ramp up from standstill to the max speed (default 300 ms). Axis-level setting."/>
+                                    </StackPanel>
                                 </StackPanel>
                             </StackPanel>
                         </StackPanel>

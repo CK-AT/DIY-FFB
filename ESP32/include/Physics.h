@@ -193,6 +193,75 @@ class Sim {
                 _x_max = val;
             }
         }
+        // Function-change transition (speed-limit phase).
+        //
+        // A new function's elements (springs, force maps, rest points) can
+        // differ completely from the old one's, so applying them as-is would
+        // throw the plunger at its new rest position with full spring force.
+        // This used to be handled by clamping the limits to the current
+        // position and letting the window open at the 20 mm/s limit slew,
+        // which was safe but took ~10 s on a 200 mm collective. Instead, the
+        // limits are now set straight away and the plunger speed is capped
+        // while the new function settles:
+        //   - start_transition(): v_cap starts at the current speed (0 at
+        //     rest, so no jerk when the user is moving the axis) and ramps
+        //     linearly to v_max over ramp_ms;
+        //   - the phase ends when the plunger has been slower than
+        //     k_tr_settle_v for k_tr_settle_ms (after the ramp, with the
+        //     limits at their targets) or after k_tr_timeout_ms;
+        //   - the cap is then released smoothly: v_cap keeps ramping up to
+        //     k_tr_release_factor * v_max over ramp_ms, then the cap is off;
+        //   - meanwhile the set_x_min/max window widens at once, narrows at
+        //     once down to the plunger, and moves on at a rate that soft-
+        //     starts from 0 to v_max (instead of the 20 mm/s slew), so a
+        //     plunger outside the new range is brought in smoothly.
+        // The cap bounds speed, not acceleration: within it the new forces
+        // act normally (e.g. a reversal toward an opposite rest point).
+        // Calling it again mid-transition restarts it. It only bumps a request
+        // counter that the next update() picks up.
+        static constexpr float k_tr_default_v_max = 150.0f;    // mm/s
+        static constexpr float k_tr_default_ramp_ms = 300.0f;  // ms
+        static constexpr float k_tr_settle_v = 3.0f;           // mm/s
+        static constexpr float k_tr_settle_ms = 300.0f;
+        static constexpr float k_tr_timeout_ms = 5000.0f;
+        static constexpr float k_tr_release_factor = 10.0f;
+        static constexpr float k_limit_slew_rate = 20.0f;      // mm/s
+        // 0 (proto3 unset) = default.
+        void set_transition_params(float v_max, float ramp_ms) {
+            _tr_v_max = v_max > 0.0f ? v_max : k_tr_default_v_max;
+            _tr_ramp_ms = ramp_ms > 0.0f ? ramp_ms : k_tr_default_ramp_ms;
+        }
+        float get_transition_v_max(void) const {
+            return _tr_v_max;
+        }
+        float get_transition_ramp_ms(void) const {
+            return _tr_ramp_ms;
+        }
+        // Re-anchor the integrator to the position the servo was actually
+        // commanded to (the published contact position). Normally that is
+        // _x itself and nothing changes -- velocity and double precision are
+        // kept, so a user moving the axis is not stopped. It differs when the
+        // axis was following another one (POSITION_MODE_FETCH_PRIMARY*), whose
+        // position replaced the sim output; then the sim restarts at rest at
+        // x, so the servo does not jump to a stale sim position. (The old
+        // clamp-to-current-position window did this implicitly.)
+        void sync_position(float x) {
+            if (fabs((double)x - _x) > 0.01) {
+                _x = x;
+                _x_prev = x;
+                _v = 0.0f;
+            }
+        }
+        void start_transition(void) {
+            _tr_request = _tr_request + 1;
+        }
+        bool in_transition(void) const {
+            return _tr_phase != TransitionPhase::Idle;
+        }
+        // Current speed cap in mm/s; negative when no cap is active.
+        float get_v_cap(void) const {
+            return _tr_phase == TransitionPhase::Idle ? -1.0f : _tr_cap;
+        }
         float get_x_min(void) {
             return _x_min_tgt;
         }
@@ -230,6 +299,18 @@ class Sim {
         float _x_vib = 0.0f;
         float _dt_ms = 0.0f;
         float _min_damping = 0.0f;
+
+        enum class TransitionPhase : uint8_t { Idle, Active, Release };
+        void update_transition(float dt);
+        float _tr_v_max = k_tr_default_v_max;
+        float _tr_ramp_ms = k_tr_default_ramp_ms;
+        volatile uint32_t _tr_request = 0;
+        uint32_t _tr_seen = 0;
+        TransitionPhase _tr_phase = TransitionPhase::Idle;
+        float _tr_cap = 0.0f;      // mm/s
+        float _tr_lim_rate = 0.0f; // mm/s, limit-window rate during a transition
+        float _tr_t_ms = 0.0f;     // time since start
+        float _tr_slow_ms = 0.0f;  // time continuously below k_tr_settle_v
 };
 
 class CompoundElement : public SimElement {

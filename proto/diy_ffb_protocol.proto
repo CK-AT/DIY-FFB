@@ -195,6 +195,13 @@ message AxisConfig {
   // at the integrator regardless of which function is active or what frames are
   // flowing. 0 = no floor (default).
   float min_damping = 19;
+  // Function-change transition: after every function config apply, Sim caps the
+  // plunger speed while the new function's springs/forces settle, instead of
+  // clamping the axis and slowly opening its limits. The cap ramps from 0 to
+  // transition_v_max over transition_ramp_ms. 0 = firmware default
+  // (150 mm/s, 300 ms).
+  uint32 transition_v_max = 20;  // mm/s
+  uint32 transition_ramp_ms = 21;
 }
 
 enum ControllerAxis {

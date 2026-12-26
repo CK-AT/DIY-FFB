@@ -126,6 +126,7 @@ namespace DiyFfb
             _editingMode = AxisEditingMode.AxisBase;
             _selectedFunctionId = -1;
             ReloadBaseConfig();
+            UpdateTransitionUi();
         }
 
         /// <summary>
@@ -137,6 +138,7 @@ namespace DiyFfb
             _editingMode = AxisEditingMode.FunctionOverride;
             _selectedFunctionId = functionId;
             LoadFunctionOverrideConfig();
+            UpdateTransitionUi();
 
             int axisId = (int)config.AxisId;
             var overrides = plugin?.ConfigOrchestrator.GetAxisParameterOverride(functionId, axisId);
@@ -477,6 +479,7 @@ namespace DiyFfb
             // Reset to base mode when loading a new axis config
             _editingMode = AxisEditingMode.AxisBase;
             _selectedFunctionId = -1;
+            UpdateTransitionUi();
             OverrideChanged?.Invoke();
         }
 
@@ -552,6 +555,7 @@ namespace DiyFfb
 
             UpdateOscillationGuardUi(EnsureOscillationGuardConfig());
             UpdateMinDampingUi();
+            UpdateTransitionUi();
             UpdateStaticBalanceUi(EnsureStaticBalanceConfig());
             UpdateStaticBalancePlot();
             if (LabelStaticBalanceStatus != null && staticBalanceSamples.Count == 0)
@@ -905,6 +909,56 @@ namespace DiyFfb
         {
             if (TextMinDamping == null || config == null) return;
             TextMinDamping.Text = config.MinDamping.ToString("0.###", CultureInfo.CurrentCulture);
+        }
+
+        // === Function-change transition (speed cap while a new function settles) ===
+        // Axis-level only (no per-function override): edits are taken in
+        // AxisBase mode, the boxes are read-only while editing a function
+        // override. 0 in the config means "firmware default"; the UI shows the
+        // effective value and only writes when the user edits.
+
+        private const uint TransitionDefaultVMax = 150;     // mm/s, matches Sim::k_tr_default_v_max
+        private const uint TransitionDefaultRampMs = 300;   // ms, matches Sim::k_tr_default_ramp_ms
+        private bool _suppressTransitionUi;
+
+        private void Transition_TextChanged(object sender, TextChangedEventArgs e)
+        {
+            if (config == null || _suppressTransitionUi) return;
+            if (_editingMode != AxisEditingMode.AxisBase) return;
+            if (sender == TextTransitionVMax && TryParseUInt(TextTransitionVMax.Text, out uint vMax))
+            {
+                config.TransitionVMax = Math.Min(vMax, (uint)ushort.MaxValue);
+            }
+            else if (sender == TextTransitionRampMs && TryParseUInt(TextTransitionRampMs.Text, out uint rampMs))
+            {
+                config.TransitionRampMs = Math.Min(rampMs, (uint)ushort.MaxValue);
+            }
+        }
+
+        private void Transition_LostFocus(object sender, RoutedEventArgs e)
+        {
+            if (config == null) return;
+            UpdateTransitionUi();
+        }
+
+        private void UpdateTransitionUi()
+        {
+            if (TextTransitionVMax == null || TextTransitionRampMs == null || config == null) return;
+            _suppressTransitionUi = true;
+            try
+            {
+                uint vMax = config.TransitionVMax != 0 ? config.TransitionVMax : TransitionDefaultVMax;
+                uint rampMs = config.TransitionRampMs != 0 ? config.TransitionRampMs : TransitionDefaultRampMs;
+                TextTransitionVMax.Text = vMax.ToString(CultureInfo.CurrentCulture);
+                TextTransitionRampMs.Text = rampMs.ToString(CultureInfo.CurrentCulture);
+                bool editable = _editingMode == AxisEditingMode.AxisBase;
+                TextTransitionVMax.IsEnabled = editable;
+                TextTransitionRampMs.IsEnabled = editable;
+            }
+            finally
+            {
+                _suppressTransitionUi = false;
+            }
         }
 
         private void UpdateOscillationGuardUi(AxisConfig.Types.OscillationGuard guard)

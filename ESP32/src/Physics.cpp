@@ -127,9 +127,64 @@ void Cam::update(const SimState &state, SimAccumulators &accum) {
     accum.f_sum += _f_max * fastmath::fast_sinf(float(PI) * z);
 }
 
+void Sim::update_transition(float dt) {
+    // Pick up a start_transition() request (possibly from another task).
+    uint32_t req = _tr_request;
+    if (req != _tr_seen) {
+        _tr_seen = req;
+        // The limit-window rate soft-starts from 0 on a fresh transition; a
+        // restart keeps its current rate so a plunger being moved by a limit
+        // is not stopped dead.
+        _tr_lim_rate = _tr_phase == TransitionPhase::Idle ? 0.0f : min(_tr_lim_rate, _tr_v_max);
+        _tr_phase = TransitionPhase::Active;
+        _tr_t_ms = 0.0f;
+        _tr_slow_ms = 0.0f;
+        // Start the cap at the current speed rather than at 0: at rest this is
+        // the soft start from 0, but if the user is moving the axis (or a
+        // transition restarts mid-motion) a 0 cap would stop the plunger dead
+        // -- a velocity step. From |v| the cap then ramps toward v_max.
+        _tr_cap = min(fabsf(_v), k_tr_release_factor * _tr_v_max);
+    }
+    if (_tr_phase == TransitionPhase::Idle || !(dt > 0.0f)) return;
+
+    float ramp_ms = max(_tr_ramp_ms, 1.0f);
+    if (_tr_phase == TransitionPhase::Active) {
+        _tr_t_ms += dt;
+        float step = _tr_v_max / ramp_ms * dt;
+        if (_tr_cap < _tr_v_max) {
+            _tr_cap = min(_tr_cap + step, _tr_v_max);
+        } else {
+            _tr_cap = max(_tr_cap - step, _tr_v_max);
+        }
+        _tr_lim_rate = min(_tr_lim_rate + step, _tr_v_max);
+        // Settled = slow, after the soft start, and with the limit window at
+        // its targets (a still-moving limit may yet push the plunger).
+        bool limits_done = fabsf(_x_min - _x_min_tgt) < 1e-3f && fabsf(_x_max - _x_max_tgt) < 1e-3f;
+        if (_tr_t_ms >= ramp_ms && fabsf(_v) < k_tr_settle_v && limits_done) {
+            _tr_slow_ms += dt;
+        } else {
+            _tr_slow_ms = 0.0f;
+        }
+        if (_tr_slow_ms >= k_tr_settle_ms || _tr_t_ms >= k_tr_timeout_ms) {
+            _tr_phase = TransitionPhase::Release;
+        }
+    } else {
+        // Release: keep raising the cap instead of dropping it, so a plunger
+        // still riding the cap (timeout case) accelerates smoothly rather
+        // than jumping from cap-limited to free motion.
+        float v_end = k_tr_release_factor * _tr_v_max;
+        _tr_cap += (v_end - _tr_v_max) / ramp_ms * dt;
+        _tr_lim_rate = _tr_cap;
+        if (_tr_cap >= v_end) {
+            _tr_phase = TransitionPhase::Idle;
+        }
+    }
+}
+
 void Sim::update(float &dt, float &f_in, bool final_f) {
     _dt_ms = dt;
     _v = (_x - _x_prev) * 1000.0 / dt;
+    update_transition(dt);
 
     SimState state;
     state.x = _x;
@@ -158,8 +213,36 @@ void Sim::update(float &dt, float &f_in, bool final_f) {
         }
     }
 
-    _x_min += constrain(_x_min_tgt - _x_min, -20.0 * dt / 1000.0, 20.0 * dt / 1000.0);
-    _x_max += constrain(_x_max_tgt - _x_max, -20.0 * dt / 1000.0, 20.0 * dt / 1000.0);
+    // Limit slew. The 20 mm/s rate is what physics elements rely on when
+    // they move the window via accum (StaticBalancer drives the plunger to
+    // each calibration point this way), and what plain set_x_min/max changes
+    // outside a transition get. During a function-change transition the
+    // window set via set_x_min/max instead
+    //   - widens at once (a wider window never pushes the plunger),
+    //   - narrows at once down to the plunger, but not past it,
+    //   - then moves on at the transition limit rate, which soft-starts from
+    //     0 like the cap, so a plunger outside the new range is brought in
+    //     smoothly at up to v_max instead of crawling in at 20 mm/s.
+    float slew_rate = k_limit_slew_rate;
+    if (_tr_phase != TransitionPhase::Idle && !accum.has_limits_override) {
+        float x_now = (float)_x;
+        if (_x_max_tgt >= _x_max) {
+            _x_max = _x_max_tgt;
+        } else {
+            _x_max = min(_x_max, max(_x_max_tgt, x_now));
+        }
+        if (_x_min_tgt <= _x_min) {
+            _x_min = _x_min_tgt;
+        } else {
+            _x_min = max(_x_min, min(_x_min_tgt, x_now));
+        }
+        // No 20 mm/s floor here: the rate soft-starts from 0 together with
+        // the cap, so the plunger is never pushed faster than the cap.
+        slew_rate = _tr_lim_rate;
+    }
+    float slew_step = slew_rate * dt / 1000.0f;
+    _x_min += constrain(_x_min_tgt - _x_min, -slew_step, slew_step);
+    _x_max += constrain(_x_max_tgt - _x_max, -slew_step, slew_step);
 
     // Axis-level safety damping floor (AxisConfig.min_damping). Applied
     // unconditionally regardless of which function is active or what frames
@@ -213,6 +296,21 @@ void Sim::update(float &dt, float &f_in, bool final_f) {
     // truncate the result back to float ULP, re-introducing the stiction the
     // double position state is meant to remove (see Physics.h _x comment).
     double x_raw = (2.0 * _x) - _x_prev + (((_a * dt * dt) / 1000.0) / 1000.0);
+    // Transition speed cap: limit this step's displacement to v_cap*dt. The
+    // step is only shortened, never redirected or lengthened, so the velocity
+    // the next step derives from (_x - _x_prev) is the capped one and the
+    // cap can only remove kinetic energy (an ideal speed governor), never add
+    // it. The forces computed above are left untouched, so the moment the
+    // cap releases the integrator simply continues from a coherent state.
+    if (_tr_phase != TransitionPhase::Idle) {
+        double max_step = (double)_tr_cap * dt / 1000.0;
+        double step = x_raw - _x;
+        if (step > max_step) {
+            x_raw = _x + max_step;
+        } else if (step < -max_step) {
+            x_raw = _x - max_step;
+        }
+    }
     _x_prev = _x;
     _x = constrain(x_raw, (double)_x_min, (double)_x_max);
     _f_sum = accum.f_sum;
