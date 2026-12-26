@@ -78,6 +78,7 @@ AxisAction.*                                int_size:IS_8
 AxisState.*                                 int_size:IS_16
 
 StaticBalanceResult.f_offset                max_count:32
+StaticBalanceResult.f_offset_down           max_count:32
 
 GatewayState.*                              int_size:IS_8
 

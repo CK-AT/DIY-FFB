@@ -556,9 +556,15 @@ void loop() {
         msg.payload.static_balance_result.x_max = pending_result.x_max;
         msg.payload.static_balance_result.sample_step = pending_result.step;
         msg.payload.static_balance_result.f_offset_count = static_cast<pb_size_t>(pending_result.count);
+        msg.payload.static_balance_result.f_offset_down_count = static_cast<pb_size_t>(pending_result.count);
         for (uint16_t idx = 0; idx < pending_result.count; idx++) {
-            msg.payload.static_balance_result.f_offset[idx] = pending_result.samples[idx];
+            msg.payload.static_balance_result.f_offset[idx] = pending_result.samples_up[idx];
+            msg.payload.static_balance_result.f_offset_down[idx] = pending_result.samples_down[idx];
         }
+        msg.payload.static_balance_result.settle_timeouts = pending_result.settle_timeouts;
+        msg.payload.static_balance_result.timeout_mask_up = pending_result.timeout_mask_up;
+        msg.payload.static_balance_result.timeout_mask_down = pending_result.timeout_mask_down;
+        msg.payload.static_balance_result.duration_ms = pending_result.duration_ms;
         if (comm_manager.send_message_to_gateway(msg, pending_result.comm_channel)) {
             pending_static_balance_result = false;
             if (servo) {
@@ -740,7 +746,7 @@ void on_axis_action(const AxisAction &axis_action, CommChannel comm_channel) {
         case AxisAction_start_static_balance_calibration_tag:
             function_elements.disable();
             static_balancer.start_calibration(config_manager.get_x_contact_point_min(), config_manager.get_x_contact_point_max(),
-                                              /*step_mm=*/0.0f, /*settle_ms=*/30, comm_channel);
+                                              /*step_mm=*/0.0f, StaticBalancer::k_default_min_settle_ms, comm_channel);
             break;
         case AxisAction_start_homing_tag:
             if (servo) {

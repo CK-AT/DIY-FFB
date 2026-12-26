@@ -2697,6 +2697,19 @@ namespace DiyFfb
                     break;
                 case Message.PayloadOneofCase.StaticBalanceResult:
                     RegisterAxisChannel(msg.StaticBalanceResult.AxisId, port);
+                    {
+                        var sbResult = msg.StaticBalanceResult;
+                        var sbAnalysis = AxisConfigControl.AnalyzeStaticBalanceResult(sbResult);
+                        SetDebugOutput(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                            "Axis {0} static balance: {1}, {2:0.0} s", (int)sbResult.AxisId, sbAnalysis.Summary, sbAnalysis.DurationMs / 1000.0),
+                            sbAnalysis.SettleTimeouts > 0 ? UiLogLevel.Warning : UiLogLevel.Info);
+                        if (sbAnalysis.Friction != null)
+                        {
+                            SetDebugOutput($"Axis {(int)sbResult.AxisId} static balance friction per point [N]: " +
+                                string.Join(" ", sbAnalysis.Friction.Select(f => f.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture))),
+                                UiLogLevel.Debug);
+                        }
+                    }
                     if (axes.TryGetValue(msg.StaticBalanceResult.AxisId, out Axis axis))
                     {
                         AxisConfigControl.ApplyStaticBalanceResult(axis.Config, msg.StaticBalanceResult);

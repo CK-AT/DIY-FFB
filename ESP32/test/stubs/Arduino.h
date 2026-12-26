@@ -79,3 +79,7 @@ inline void delay(unsigned long) {
 inline unsigned long micros(void) {
     return 0;
 }
+
+// LogOutput.h declares this extern; on target CommManager.cpp defines it.
+// nullptr makes LogOutput::printf a no-op in native tests.
+inline QueueHandle_t _log_queue_data = nullptr;

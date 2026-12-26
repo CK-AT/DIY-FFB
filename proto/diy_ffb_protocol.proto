@@ -589,8 +589,24 @@ message StaticBalanceResult {
   float x_max = 3;
   // sample spacing in mm
   float sample_step = 4;
-  // force offsets in N for each sample from x_min to x_max
+  // force offsets in N for each sample from x_min to x_max, held after an
+  // UPWARD approach (from the x_min side). Firmware without f_offset_down
+  // sends a one-way sweep here, so old plugins still get a usable curve.
   repeated float f_offset = 5;
+  // force offsets in N, same grid, held after a DOWNWARD approach (from the
+  // x_max side). When present: static curve = (f_offset + f_offset_down) / 2,
+  // friction estimate = (f_offset - f_offset_down) / 2 (positive = friction
+  // opposing the approach). The up value at x_min and the down value at x_max
+  // cannot be approached within the travel and are reconstructed from the
+  // neighbouring point's friction.
+  repeated float f_offset_down = 6;
+  // number of measured points whose settling timed out (sampled anyway)
+  uint32 settle_timeouts = 7;
+  // per-point settle-timeout flags, bit i = sample i
+  uint32 timeout_mask_up = 8;
+  uint32 timeout_mask_down = 9;
+  // total calibration duration in ms
+  uint32 duration_ms = 10;
 }
 
 message GatewayState {

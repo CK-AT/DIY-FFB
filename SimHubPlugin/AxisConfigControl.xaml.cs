@@ -982,12 +982,17 @@ namespace DiyFfb
         {
             ApplyStaticBalanceResult(config, result);
 
-            staticBalanceSamples = new List<float>(result.FOffset);
+            var analysis = AnalyzeStaticBalanceResult(result);
+            staticBalanceSamples = analysis.Static;
             staticBalanceXMin = result.XMin;
             staticBalanceXMax = result.XMax;
             staticBalanceStep = result.SampleStep;
 
-            LabelStaticBalanceStatus.Content = $"Samples: {staticBalanceSamples.Count}";
+            LabelStaticBalanceStatus.Content = analysis.Summary;
+            LabelStaticBalanceStatus.ToolTip = analysis.Bidirectional
+                ? "Curve = average of the up and down sweeps (friction cancelled).\n" +
+                  "Friction = (up - down) / 2 per point; positive = opposes motion. Not applied to friction compensation."
+                : "Firmware sent a one-way sweep: the curve still includes the mechanism's static friction.";
             UpdateStaticBalanceUi(EnsureStaticBalanceConfig());
             UpdateStaticBalancePlot();
         }
@@ -1017,6 +1022,82 @@ namespace DiyFfb
             staticBalanceStep = 0.0f;
         }
 
+        /// <summary>
+        /// Static-balance calibration result split into the static curve (weight + springs)
+        /// and the mechanism's friction estimate.
+        /// </summary>
+        public sealed class StaticBalanceAnalysis
+        {
+            /// <summary>Curve to fit/plot (N per grid point).</summary>
+            public List<float> Static;
+            /// <summary>Per-point friction (N), (up - down) / 2; null for one-way firmware.</summary>
+            public List<float> Friction;
+            public bool Bidirectional;
+            public float FrictionMean;
+            /// <summary>Friction value with the largest magnitude (signed).</summary>
+            public float FrictionMax;
+            public uint SettleTimeouts;
+            public uint DurationMs;
+
+            public string Summary
+            {
+                get
+                {
+                    if (!Bidirectional)
+                    {
+                        return $"Samples: {Static.Count} (one-way, incl. friction)";
+                    }
+                    string text = string.Format(CultureInfo.CurrentCulture,
+                        "Samples: {0} up+down, friction mean {1:0.00} N / max {2:0.00} N",
+                        Static.Count, FrictionMean, FrictionMax);
+                    if (SettleTimeouts > 0)
+                    {
+                        text += $", {SettleTimeouts} settle timeout(s)";
+                    }
+                    return text;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Firmware 0.4.14+ measures every point after an upward (FOffset) and a downward
+        /// (FOffsetDown) approach. A one-way sweep holds the mechanism's static friction in the
+        /// approach direction at every point, so the curve is fitted to the average, which cancels
+        /// it; half the difference is the friction estimate. Older firmware sends FOffset only:
+        /// fall back to it unchanged.
+        /// </summary>
+        public static StaticBalanceAnalysis AnalyzeStaticBalanceResult(StaticBalanceResult result)
+        {
+            var analysis = new StaticBalanceAnalysis
+            {
+                Static = new List<float>(result.FOffset),
+                SettleTimeouts = result.SettleTimeouts,
+                DurationMs = result.DurationMs
+            };
+            if (result.FOffsetDown.Count != result.FOffset.Count || result.FOffset.Count == 0)
+            {
+                return analysis;
+            }
+            analysis.Bidirectional = true;
+            analysis.Friction = new List<float>(result.FOffset.Count);
+            double sum = 0.0;
+            for (int i = 0; i < result.FOffset.Count; i++)
+            {
+                float up = result.FOffset[i];
+                float down = result.FOffsetDown[i];
+                analysis.Static[i] = 0.5f * (up + down);
+                float friction = 0.5f * (up - down);
+                analysis.Friction.Add(friction);
+                sum += friction;
+                if (Math.Abs(friction) > Math.Abs(analysis.FrictionMax))
+                {
+                    analysis.FrictionMax = friction;
+                }
+            }
+            analysis.FrictionMean = (float)(sum / result.FOffset.Count);
+            return analysis;
+        }
+
         public static void ApplyStaticBalanceResult(AxisConfig axisConfig, StaticBalanceResult result)
         {
             if (axisConfig == null || result == null)
@@ -1038,7 +1119,7 @@ namespace DiyFfb
                 halfRange = 1.0f;
             }
 
-            float[] coeffs = FitPolynomial(result.FOffset, xMin, step, center, halfRange, 4);
+            float[] coeffs = FitPolynomial(AnalyzeStaticBalanceResult(result).Static, xMin, step, center, halfRange, 4);
             var staticCfg = EnsureStaticBalanceConfig(axisConfig);
             staticCfg.XCenter = center;
             staticCfg.XHalfRange = halfRange;
