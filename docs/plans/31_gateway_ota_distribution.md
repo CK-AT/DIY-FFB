@@ -1232,6 +1232,17 @@ first draft of this plan, in short:
 - The HTTP-failure retry hole was found on hardware too (§7.4). Its fixes
   (plugin retry policy, gateway decline classification, axis GET retries) are
   build + native/harness tested only.
+- **2026-12-26: six axes updated from the gateway to 0.4.15** (gateway
+  USB-flashed first). Evidence from the DeviceInfo log lines after the run:
+  - all six axes report v0.4.15, reset reason SW, same uptime: the AP
+    distribution worked end to end with six axes;
+  - none reports `rolled_back`: the phase-0 self-test confirmed the new image on
+    every axis (VALID path; a provoked rollback is still untested);
+  - the gateway (reset reason USB = the flash, up longer than the session) did
+    not brown out during the session; its heap low-water mark was 100 KB
+    (194 KB free afterwards, largest block 95 KB), i.e. the AP session costs
+    ~90 KB at peak. Axes: 188 KB free, 143 KB largest block (no PSRAM on the
+    ESP32-S3-MINI-1U-N8).
 
 **Still pending (not tested on hardware):**
 - Phase 3: rig validation with RSSI logging per axis, and the whole
