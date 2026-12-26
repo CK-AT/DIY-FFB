@@ -730,6 +730,14 @@ message DeviceInfo {
   // reset before the self-test confirmed it) and the previous image is running.
   // Derived from otadata: stays set across reboots until the next OTA install.
   bool rolled_back = 11;
+  // Internal heap (bytes, MALLOC_CAP_8BIT) at the time of sending: free now, the
+  // lowest free value since boot, and the largest free contiguous block (what a
+  // single allocation such as a capture buffer can get). The board (ESP32-S3-
+  // MINI-1U-N8) has no PSRAM, so this is the whole reserve. Firmware before
+  // 0.4.15 sends 0.
+  uint32 heap_free = 12;
+  uint32 heap_min_free = 13;
+  uint32 heap_largest_block = 14;
 }
 
 // Bit flags for DeviceInfo.capabilities (Plan 31 §7.1).

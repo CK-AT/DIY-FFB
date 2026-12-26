@@ -3,6 +3,7 @@
 #include <ConfigManager.h>
 #include <DiyUsb.h>
 #include <Esp.h>
+#include <esp_heap_caps.h>
 #include <Joystick_ESP32S2.h>
 #include <LogOutput.h>
 #include <OtaRollback.h>
@@ -597,6 +598,9 @@ void CommManager::build_device_info_message(Message &msg) {
         DeviceCapability_DEVICE_CAPABILITY_OTA_SELF_TEST |
         (is_gateway() ? (DeviceCapability_DEVICE_CAPABILITY_SERVES_OTA_AP | DeviceCapability_DEVICE_CAPABILITY_OTA_AP_PARALLEL) : 0);
     msg.payload.device_info.rolled_back = OtaRollback::rolled_back();
+    msg.payload.device_info.heap_free = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    msg.payload.device_info.heap_min_free = heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT);
+    msg.payload.device_info.heap_largest_block = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
 }
 
 // Starts the actual join after the diagnostic scan.

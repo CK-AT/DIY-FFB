@@ -2343,6 +2343,12 @@ namespace DiyFfb
             string text = rebooted
                 ? $"{who} rebooted ({info.ResetReason}), v{info.FwVersion}, up {upText}"
                 : $"{who} connected, up {upText} (last reset: {info.ResetReason}), v{info.FwVersion}";
+            // Heap reserve (firmware >= 0.4.15; older sends 0): free now / lowest since
+            // boot / largest single block. No PSRAM on PCB 13, so this is all there is.
+            if (info.HeapFree > 0)
+            {
+                text += $", heap {info.HeapFree / 1024} KB free (min {info.HeapMinFree / 1024} KB, largest block {info.HeapLargestBlock / 1024} KB)";
+            }
             UiLogLevel level = rebooted && abnormal ? UiLogLevel.Error : (rebooted ? UiLogLevel.Warning : UiLogLevel.Info);
             AppendUiLog(text, level, fromGateway ? UiLogSourceKind.Gateway : UiLogSourceKind.Axis,
                         fromGateway ? (int)info.GatewayId : (int)info.AxisId);
