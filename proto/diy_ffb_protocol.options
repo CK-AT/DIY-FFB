@@ -102,6 +102,8 @@ OtaSessionStatus.axis_id                    int_size:IS_8
 OtaSessionStatus.detail                     max_length:20
 OtaSessionStatus.*_axes                     int_size:IS_8
 
+CanBusStats.hs_frames_per_axis              max_count:8
+
 ConfigItem                                  skip_message:true
 
 ConfigItemsList                             skip_message:true

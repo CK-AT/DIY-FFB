@@ -817,6 +817,13 @@
                                         <Label Content="Profile Backup" FontFamily="Arial Black" FontSize="10" Height="20" Width="160" Padding="0,0,0,0" VerticalContentAlignment="Center" HorizontalAlignment="Left" Margin="0,12,0,0"/>
                                         <styles:SHButtonPrimary x:Name="btn_save_ffb_map" Click="btn_save_ffb_map_Click" Width="160" Height="25" Content="Export All Profiles" HorizontalAlignment="Left" Margin="0,4,0,0" Padding="15,0,15,0" VerticalContentAlignment="Center" ToolTip="Export all FFB profiles to a single file." />
                                         <styles:SHButtonPrimary x:Name="btn_load_ffb_map" Click="btn_load_ffb_map_Click" Width="160" Height="25" Content="Import All Profiles" HorizontalAlignment="Left" Margin="0,4,0,0" Padding="15,0,15,0" VerticalContentAlignment="Center" ToolTip="Import FFB profiles from a backup file." />
+                                        <!-- CAN bus statistics from the gateway, 1 Hz (firmware >= 0.4.16, Plan 32 phase 0) -->
+                                        <StackPanel Height="20" Width="160" Orientation="Horizontal" HorizontalAlignment="Left" Margin="0,12,0,0">
+                                            <Label Content="CAN Bus" FontFamily="Arial Black" FontSize="10" Height="20" Width="100" Padding="0,0,0,0" VerticalContentAlignment="Center" HorizontalAlignment="Left"/>
+                                            <styles:SHButtonPrimary x:Name="btn_copy_can_stats" Click="btn_copy_can_stats_Click" Width="55" Content="Copy" Height="18" Margin="5,0,0,0" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" FontSize="10" MinHeight="18" ToolTip="Copy the latest CAN bus statistics, the highest-load interval and the session totals as text." />
+                                        </StackPanel>
+                                        <TextBlock x:Name="TextBlock_CanBusStats" Text="no data (gateway firmware &gt;= 0.4.16)" FontFamily="Arial" FontSize="10" Width="160" TextWrapping="Wrap" Margin="0,2,0,0" ToolTip="Frames per second the gateway saw on the bus, by ID class, and the bus load with worst-case bit stuffing. Plan 32 keeps the worst case under 70 %."/>
+                                        <TextBlock x:Name="TextBlock_CanBusProblems" Text="" FontFamily="Arial" FontSize="10" Width="160" TextWrapping="Wrap" Margin="0,2,0,0" Foreground="Gray" ToolTip="Lost frames (RX queue full, FIFO overrun, TX queue full, USB writer) and bus errors in the last second."/>
                                     </StackPanel>
                                 </Border>
                             </StackPanel>

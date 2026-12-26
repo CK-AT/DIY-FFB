@@ -76,6 +76,15 @@ namespace DiyFfb
         private System.Windows.Threading.DispatcherTimer stateUiTimer;
         private readonly AxisState[] pendingAxisStates = new AxisState[(int)AxisID._8 + 1];
         private GatewayState pendingGatewayState;
+        // CanBusStats (gateway >= 0.4.16, Plan 32 phase 0): 1 Hz, latest-value slot
+        // filled on the reader thread, drained by stateUiTimer like GatewayState.
+        private CanBusStats pendingCanBusStats;
+        private readonly CanBusStatsView canBusStats = new CanBusStatsView();
+        private DateTime lastCanBusWarnUtc = DateTime.MinValue;
+        private bool canBusStatsStaleShown = true;
+        // At most one warning line per this interval while the condition lasts.
+        private static readonly TimeSpan CanBusWarnInterval = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan CanBusStatsStale = TimeSpan.FromSeconds(3);
 
         private readonly SolidColorBrush defaultcolor = new SolidColorBrush(Colors.White);
         private readonly SolidColorBrush lightcolor = new SolidColorBrush(Color.FromRgb(0xD8, 0xE6, 0xFF));
@@ -2626,6 +2635,9 @@ namespace DiyFfb
                 case Message.PayloadOneofCase.GatewayState:
                     ProcessGatewayState(port, msg.GatewayState);
                     return;
+                case Message.PayloadOneofCase.CanBusStats:
+                    Volatile.Write(ref pendingCanBusStats, msg.CanBusStats);
+                    return;
                 // Log lines are batched into the UI by stateUiTimer (see EnqueueUiLog).
                 case Message.PayloadOneofCase.AxisLogMessage:
                 {
@@ -2673,8 +2685,61 @@ namespace DiyFfb
                 OnGatewayStateForOta(gatewayState);
             }
 
+            UpdateCanBusStatsUi(Interlocked.Exchange(ref pendingCanBusStats, null));
+
             TickGatewayOta();
             FlushPendingUiLogs();
+        }
+
+        // UI thread (stateUiTimer). stats == null: nothing new this tick; then only
+        // the staleness check runs.
+        private void UpdateCanBusStatsUi(CanBusStats stats)
+        {
+            DateTime nowUtc = DateTime.UtcNow;
+            if (stats == null)
+            {
+                if (!canBusStatsStaleShown && canBusStats.Latest != null && nowUtc - canBusStats.LatestUtc > CanBusStatsStale)
+                {
+                    canBusStatsStaleShown = true;
+                    TextBlock_CanBusStats.Text = "no data for " + (int)(nowUtc - canBusStats.LatestUtc).TotalSeconds + " s\n" + TextBlock_CanBusStats.Text;
+                    TextBlock_CanBusStats.Foreground = Brushes.Gray;
+                }
+                return;
+            }
+
+            canBusStats.Add(stats, nowUtc);
+            canBusStatsStaleShown = false;
+            TextBlock_CanBusStats.Text = CanBusStatsView.FormatCompact(stats);
+            TextBlock_CanBusStats.ClearValue(TextBlock.ForegroundProperty);
+            string problems = CanBusStatsView.FormatProblems(stats);
+            TextBlock_CanBusProblems.Text = problems.Length > 0 ? problems : "no errors";
+            TextBlock_CanBusProblems.Foreground = problems.Length > 0
+                ? (CanBusStatsView.HasLoss(stats) ? Brushes.OrangeRed : Brushes.Orange)
+                : Brushes.Gray;
+
+            // Over the Plan 32 ceiling, or frames lost anywhere: one line now, then at
+            // most one per CanBusWarnInterval while it lasts.
+            if (CanBusStatsView.HasProblem(stats) && nowUtc - lastCanBusWarnUtc >= CanBusWarnInterval)
+            {
+                lastCanBusWarnUtc = nowUtc;
+                AppendUiLog(CanBusStatsView.FormatLogLine(stats), UiLogLevel.Warning, UiLogSourceKind.Gateway,
+                            stats.GatewayId != GatewayID.GatewayUndefined ? (int)stats.GatewayId : (int?)null);
+            }
+        }
+
+        private void btn_copy_can_stats_Click(object sender, RoutedEventArgs e)
+        {
+            string text = canBusStats.FormatFull(DateTime.UtcNow);
+            try
+            {
+                Clipboard.SetText(text);
+                SetDebugOutput("CAN bus stats copied to the clipboard");
+            }
+            catch (Exception ex)
+            {
+                // The clipboard can be held open by another process (CLIPBRD_E_CANT_OPEN).
+                SetDebugOutput("Copy CAN bus stats failed: " + ex.Message, UiLogLevel.Warning);
+            }
         }
 
         // UI thread only. AxisState, GatewayState and log messages never come through

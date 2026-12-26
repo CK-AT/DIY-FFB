@@ -802,6 +802,42 @@ message DdsFundamentals {
   float dds2_fundamental_hz = 2;
 }
 
+// CAN bus statistics, gateway -> host at 1 Hz while a host holds the USB port
+// open (Plan 32 phase 0, §4.4). Frame counts are per interval (divide by
+// interval_ms for a rate). The gateway counts every frame it receives plus its
+// own transmissions (TWAI does not receive its own frames); the axes' own TX
+// shows up as received frames. Driver counters are deltas over the interval.
+message CanBusStats {
+  GatewayID gateway_id = 1;
+  uint32 interval_ms = 2;
+  uint32 hs_axis_frames = 3;        // 0x1xx (rx, + own tx if the gateway is also an axis)
+  uint32 ffb_frames = 4;            // 0x2xx (own tx)
+  uint32 ls_axis_frames = 5;        // 0x3xx
+  uint32 isotp_frames = 6;          // 0x700-0x73F, rx + own tx
+  uint32 debug_frames = 7;          // 0x780-0x7BF
+  uint32 other_frames = 8;          // unknown IDs (own DDS/ping: see 18/19)
+  uint32 load_worst_permille = 9;   // worst-case bit stuffing, per frame from its DLC
+  uint32 rx_missed = 10;            // TWAI rx_missed_count: RX queue full
+  uint32 tx_dropped = 11;           // own frames refused by a full TX queue (incl. ISO-TP)
+  uint32 arb_lost = 12;             // TWAI arb_lost_count (normal, not an error)
+  uint32 usb_dropped_frames = 13;   // USB FrameStream dropped + cut
+  uint32 debug_axes = 14;           // bitmask of granted debug streams (phase 2+)
+  uint32 debug_refused_axes = 15;   // bitmask of refused debug streams (phase 2+)
+  repeated uint32 hs_frames_per_axis = 16;  // 0x1xx by axis index (axis 1 first)
+  uint32 load_nominal_permille = 17;  // no stuff bits
+  uint32 dds_frames = 18;           // 0x0F0 (own tx)
+  uint32 ping_frames = 19;          // 0x7FE (own tx)
+  uint32 own_tx_frames = 20;        // all own frames accepted by the TX queue
+  uint32 isotp_tx_frames = 21;      // own share of isotp_frames
+  uint32 bus_errors = 22;           // TWAI bus_error_count
+  uint32 rx_overrun = 23;           // TWAI rx_overrun_count: hardware FIFO overrun
+  uint32 tx_failed = 24;            // TWAI tx_failed_count
+  uint32 rx_drain_max = 25;         // most frames read in one CAN poll (40 = cap hit)
+  uint32 rx_poll_gap_max_us = 26;   // longest gap between CAN polls
+  uint32 tec = 27;                  // TX error counter now
+  uint32 rec = 28;                  // RX error counter now
+}
+
 message Message {
   oneof payload {
     AxisLogMessage axis_log_message = 1;
@@ -819,6 +855,8 @@ message Message {
     StaticBalanceResult static_balance_result = 13;
     DdsFundamentals dds_fundamentals = 14;
     OtaSessionStatus ota_session_status = 15;
+    // 16 is reserved for DebugSampleBatch (Plan 32 phase 2)
+    CanBusStats can_bus_stats = 17;
   }
 }
 

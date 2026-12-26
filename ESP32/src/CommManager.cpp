@@ -162,6 +162,9 @@ void CommManager::periodic_task_func(void) {
                     _master_dds.get_fundamental(1), _master_dds.get_phase(1));
             }
         }
+        if (is_gateway()) {
+            update_can_bus_stats(now);
+        }
         // Gateway: re-send DeviceInfo whenever a host (re)opens the USB port, not
         // just once after boot. A USB-only reconnect (hub/cable/EMI) then reports
         // a long uptime, a real reboot a short one plus its reset reason.
@@ -539,6 +542,58 @@ void CommManager::send_gateway_state_message(GatewayID gateway_id, uint8_t onlin
     _state_message.payload.gateway_state.axes_present = online_flags;
     _state_message.payload.gateway_state.rssi = 255;  // TODO: make this depend on active_intercom_channel
     _state_message.payload.gateway_state.gateway_id = gateway_id;
+    send_message_to_host(_state_message);
+}
+
+// Plan 32 phase 0. The snapshot is taken every second whether or not a host is
+// connected, so the first message after a connect covers one real second
+// rather than everything since boot. Sent only with DTR up: nobody reads it
+// otherwise, and a closed port would just stall the writer.
+// _state_message is reused (same task as the AxisState/GatewayState sends) to
+// keep another ~1.5 KB Message off this task's stack (Plan 30 §10.1).
+void CommManager::update_can_bus_stats(uint32_t now) {
+    if ((now - _ti_last_can_bus_stats) < k_can_bus_stats_interval_us) return;
+    _ti_last_can_bus_stats = now;
+    CANManager::BusStatsReport r = {};
+    can_manager.take_bus_stats(r);
+    uint32_t usb_lost = serial_manager.usb_lost_frames();
+    uint32_t usb_lost_delta = BusStats::counter_delta(_usb_lost_prev, usb_lost);
+    _usb_lost_prev = usb_lost;
+    if (!DiyUsb::host_connected() || r.frames.interval_us == 0) return;
+
+    const BusStats::Snapshot &f = r.frames;
+    _state_message.which_payload = Message_can_bus_stats_tag;
+    CanBusStats &m = _state_message.payload.can_bus_stats;
+    m = CanBusStats_init_zero;
+    m.gateway_id = _config_manager->get_gateway_id();
+    m.interval_ms = (f.interval_us + 500) / 1000;
+    m.hs_axis_frames = f.total_frames(BusStats::CLASS_HS);
+    m.ffb_frames = f.total_frames(BusStats::CLASS_FFB);
+    m.ls_axis_frames = f.total_frames(BusStats::CLASS_LS);
+    m.isotp_frames = f.total_frames(BusStats::CLASS_ISOTP);
+    m.debug_frames = f.total_frames(BusStats::CLASS_DEBUG);
+    m.other_frames = f.total_frames(BusStats::CLASS_OTHER);
+    m.dds_frames = f.total_frames(BusStats::CLASS_DDS);
+    m.ping_frames = f.total_frames(BusStats::CLASS_PING);
+    m.own_tx_frames = f.own_tx_total();
+    m.isotp_tx_frames = f.tx[BusStats::CLASS_ISOTP];
+    m.load_worst_permille = BusStats::load_permille(f.bits_worst, f.interval_us, r.bitrate_bps);
+    m.load_nominal_permille = BusStats::load_permille(f.bits_nominal, f.interval_us, r.bitrate_bps);
+    m.rx_missed = r.rx_missed;
+    m.rx_overrun = r.rx_overrun;
+    m.tx_dropped = f.tx_refused;
+    m.tx_failed = r.tx_failed;
+    m.arb_lost = r.arb_lost;
+    m.bus_errors = r.bus_errors;
+    m.tec = r.tec;
+    m.rec = r.rec;
+    m.usb_dropped_frames = usb_lost_delta;
+    m.rx_drain_max = f.rx_drain_max;
+    m.rx_poll_gap_max_us = f.rx_poll_gap_max_us;
+    m.hs_frames_per_axis_count = BusStats::kMaxAxes;
+    for (uint8_t a = 0; a < BusStats::kMaxAxes; a++) {
+        m.hs_frames_per_axis[a] = f.hs_per_axis[a];
+    }
     send_message_to_host(_state_message);
 }
 

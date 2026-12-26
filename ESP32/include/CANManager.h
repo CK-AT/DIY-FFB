@@ -4,6 +4,9 @@
 #include <isotp.h>
 
 #include <ESP32-TWAI-CAN.hpp>
+#include <driver/twai.h>
+
+#include "BusStats.h"
 
 #include "CANManager.fwd.h"
 #include "ICommChannel.h"
@@ -84,6 +87,21 @@ class CANManager : public ICommChannel {
         };
 
     public:
+        // One CanBusStats interval (Plan 32 phase 0): the frame counters plus
+        // the TWAI driver's own counters as deltas since the previous call.
+        struct BusStatsReport {
+                BusStats::Snapshot frames;
+                uint32_t bitrate_bps;
+                uint32_t rx_missed;   // RX queue full (CommManagerTask not draining fast enough)
+                uint32_t rx_overrun;  // hardware RX FIFO overrun (ISR latency)
+                uint32_t arb_lost;    // own frames that lost arbitration (normal, not an error)
+                uint32_t bus_errors;  // bit/stuff/CRC/form/ACK errors seen by this node
+                uint32_t tx_failed;   // own frames the controller gave up on
+                uint32_t tec;         // current TX error counter (absolute)
+                uint32_t rec;         // current RX error counter (absolute)
+        };
+        // Snapshot and reset; call once per interval from one task.
+        void take_bus_stats(BusStatsReport &out);
         bool get_force(AxisID axis_id, float &f_contact_point) override;
         bool get_position(AxisID axis_id, float &x_contact_point) override;
         bool get_position_limits(AxisID axis_id, float &x_contact_point_min, float &x_contact_point_max) override;
@@ -132,6 +150,10 @@ class CANManager : public ICommChannel {
             }
         }
         void shared_setup(uint16_t baud_rate, int8_t tx_pin, int8_t rx_pin);
+        bool write_frame(CanFrame &frame);
+        uint32_t _bitrate_bps = 1000000;
+        uint32_t _ti_last_process = 0;
+        twai_status_info_t _twai_prev = {};
         bool check_bus(uint32_t ti_now);
         void update_timeouts(uint32_t now);
         bool try_process_high_prio_axis_frame(CanFrame &rx_frame, uint32_t now);

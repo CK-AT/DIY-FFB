@@ -121,6 +121,7 @@ class CommManager {
         void on_ffb_action(const FFBAction &ffb_action);
         void periodic_task_func(void);
         void send_gateway_state_message(GatewayID gateway_id, uint8_t online_flags);
+        void update_can_bus_stats(uint32_t now);
         bool send_axis_state_message(AxisID axis_id, uint8_t &online_flags);
         bool send_device_info(CommChannel comm_channel);
         void build_device_info_message(Message &msg);
@@ -162,6 +163,11 @@ class CommManager {
         CANManager can_manager;
         MasterDds _master_dds;
         uint32_t _ti_last_dds_sync = 0;
+        // CanBusStats (Plan 32 phase 0): snapshot every second, sent while a host
+        // holds the port open.
+        static constexpr uint32_t k_can_bus_stats_interval_us = 1000000;
+        uint32_t _ti_last_can_bus_stats = 0;
+        uint32_t _usb_lost_prev = 0;
         ConfigManager *_config_manager;
         float _f_contact_point_own = 0.0f;
         float _x_contact_point_own = 0.0f;

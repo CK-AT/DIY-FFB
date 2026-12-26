@@ -335,6 +335,7 @@
     <Compile Include="TieredConfig\OverrideFieldRegistry.cs" />
     <Compile Include="TieredConfig\TieredConfigOrchestrator.cs" />
     <Compile Include="TieredConfig\TieredConfigTypes.cs" />
+    <Compile Include="CanBusStatsView.cs" />
     <Compile Include="DiyFfbProtocol.cs" />
     <Compile Include="DiyInputController.cs" />
     <Compile Include="FrameSerial.cs" />

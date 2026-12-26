@@ -11,6 +11,10 @@ class SerialManager {
         bool setup(Stream *serial, CommManager *comm_manager, ICommChannel::OnGatewayPayload on_gateway_payload);
         void update_force_and_position(float &f_contact_point, float &x_contact_point);
         bool send_message_to_host(const Message &message, const uint8_t *raw_data, uint32_t len_raw_data);
+        // Frames to the host lost to a full/stalled USB writer, cumulative.
+        uint32_t usb_lost_frames(void) const {
+            return frame_stream.cut_frames() + frame_stream.dropped_frames();
+        }
 
     protected:
         void process(void);

@@ -1,7 +1,16 @@
 #include <CANManager.h>
 #include <LogOutput.h>
-#include <driver/twai.h>  // twai_get_status_info() for the BUS_OFF diagnostic
+#include <driver/twai.h>  // twai_get_status_info() for the BUS_OFF diagnostic and CanBusStats
 #include <math.h>
+
+#include "BusStats.h"
+
+static_assert(BusStats::kMaxAxes == MessageTools::MAX_AXES_COUNT, "CanBusStats per-axis arrays must cover every axis index");
+
+// File scope rather than a CANManager member: the isotp-c shim below is a plain
+// C callback with no CANManager pointer, and ISO-TP frames load the bus too.
+// There is one CAN controller and one CANManager per device.
+static BusStats::Counters g_bus_stats;
 
 /*****************************************************************************************************************/
 /* isotp-c shim functions */
@@ -66,8 +75,10 @@ extern "C" int isotp_user_send_can(const uint32_t id, const uint8_t *data, const
     memcpy(tx_frame.data, data, size);
     tx_frame.data_length_code = size;
     if (!ESP32Can.writeFrame(&tx_frame, 0)) {
+        g_bus_stats.on_tx_refused();
         return ISOTP_RET_NOSPACE;
     }
+    g_bus_stats.on_tx(id, size);
     return ISOTP_RET_OK;
 }
 
@@ -401,17 +412,68 @@ bool CANManager::try_process_low_prio_axis_frame(CanFrame &rx_frame, uint32_t no
     return false;
 }
 
+// Every own transmission goes through here (except the isotp-c shim, which
+// counts itself), so CanBusStats sees the gateway's own load: TWAI does not
+// receive its own frames. Counted on the gateway only, like RX: on an axis this
+// runs in the physics loop (F&P every loop) and nobody reads the result.
+bool CANManager::write_frame(CanFrame &frame) {
+    if (!ESP32Can.writeFrame(&frame, 0)) {
+        if (tx_err_cnt < 0xFFFFFFFF) {
+            tx_err_cnt++;
+        }
+        if (_is_gateway) g_bus_stats.on_tx_refused();
+        return false;
+    }
+    if (_is_gateway) g_bus_stats.on_tx(frame.identifier, frame.data_length_code);
+    return true;
+}
+
+void CANManager::take_bus_stats(BusStatsReport &out) {
+    g_bus_stats.take(out.frames, micros());
+    out.bitrate_bps = _bitrate_bps;
+    // twai_get_status_info() copies the driver's counters under its spinlock:
+    // a few microseconds, never blocks on the bus or a queue, so it is safe to
+    // call from the 1 ms CommManagerTask once per second.
+    twai_status_info_t st = {};
+    if (twai_get_status_info(&st) == ESP_OK) {
+        out.rx_missed = BusStats::counter_delta(_twai_prev.rx_missed_count, st.rx_missed_count);
+        out.rx_overrun = BusStats::counter_delta(_twai_prev.rx_overrun_count, st.rx_overrun_count);
+        out.arb_lost = BusStats::counter_delta(_twai_prev.arb_lost_count, st.arb_lost_count);
+        out.bus_errors = BusStats::counter_delta(_twai_prev.bus_error_count, st.bus_error_count);
+        out.tx_failed = BusStats::counter_delta(_twai_prev.tx_failed_count, st.tx_failed_count);
+        out.tec = st.tx_error_counter;
+        out.rec = st.rx_error_counter;
+        _twai_prev = st;
+    } else {
+        out.rx_missed = out.rx_overrun = out.arb_lost = out.bus_errors = out.tx_failed = 0;
+        out.tec = out.rec = 0;
+    }
+}
+
 void CANManager::process(void) {
     CanFrame rx_frame;
     uint8_t num_max_frames = 40;
     uint32_t now = micros();
+    // Gateway only: the axes never report these, and their process() runs in
+    // the physics loop, which should not pay for counting. (The isotp-c shim
+    // counts on every node; ISO-TP is rare on an axis and the shim has no
+    // CANManager to ask.)
+    if (_is_gateway) {
+        if (_ti_last_process != 0) g_bus_stats.on_poll_gap(now - _ti_last_process);
+        _ti_last_process = now;
+    }
     update_timeouts(now);
     broadcast_state_updates(now);
     if (check_bus(now) == false) {
         return;
     }
+    uint32_t drained = 0;
     while (num_max_frames--) {
         if (ESP32Can.readFrame(&rx_frame, 0)) {
+            if (_is_gateway) {
+                drained++;
+                g_bus_stats.on_rx(rx_frame.identifier, rx_frame.data_length_code);
+            }
             if (try_process_high_prio_axis_frame(rx_frame, now)) continue;
             if (!_is_gateway) {
                 if (try_process_dds_sync_frame(rx_frame, now)) continue;
@@ -424,9 +486,12 @@ void CANManager::process(void) {
                 if (try_process_axis_isotp_can_frame(rx_frame)) continue;
             }
         } else {
+            if (_is_gateway) g_bus_stats.on_drain(drained);
             return;
         }
     }
+    // Hit the per-call cap: frames may still be waiting in the RX queue.
+    if (_is_gateway) g_bus_stats.on_drain(drained);
     if (rx_err_cnt < 0xFFFFFFFF) {
         rx_err_cnt++;
     }
@@ -547,6 +612,7 @@ void CANManager::shared_setup(uint16_t baud_rate, int8_t tx_pin, int8_t rx_pin) 
     t_config.ssp_offset = 0;
     t_config.triple_sampling = false;
     ESP32Can.begin(ESP32Can.convertSpeed(baud_rate), tx_pin, rx_pin, 40, 40, nullptr, nullptr, &t_config);
+    _bitrate_bps = (uint32_t)baud_rate * 1000;
     isotp_init_link(&(gateway_isotp_state.link), 0x710 + own_axis_index, gateway_isotp_state.isotp_link_tx_buff, sizeof(IsotpState::isotp_link_tx_buff),
                     gateway_isotp_state.isotp_link_rx_buff, sizeof(IsotpState::isotp_link_rx_buff));
     isotp_init_link(&(outbound_logging_isotp_state.link), 0x730 + own_axis_index, outbound_logging_isotp_state.isotp_link_tx_buff, sizeof(IsotpStateOutboundLogging::isotp_link_tx_buff),
@@ -629,10 +695,7 @@ bool CANManager::send_force_and_position(float &f_contact_point, float &x_contac
     tx_frame.identifier = 0x100 + (AxisFrameTypesHS::FORCE_AND_POSITION << 4) + own_axis_index;
     memcpy(tx_frame.data, &(axis_states[own_axis_index].force_and_position), sizeof(ForceAndPosition));
     tx_frame.data_length_code = sizeof(ForceAndPosition);
-    if (!ESP32Can.writeFrame(&tx_frame, 0)) {
-        if (tx_err_cnt < 0xFFFFFFFF) {
-            tx_err_cnt++;
-        }
+    if (!write_frame(tx_frame)) {
         return false;
     }
     return true;
@@ -666,10 +729,7 @@ bool CANManager::send_dds_sync(float dds1_hz, float dds1_phase,
     tx_frame.identifier = kDdsSyncCanId;
     tx_frame.data_length_code = sizeof(payload);
     memcpy(tx_frame.data, &payload, sizeof(payload));
-    if (!ESP32Can.writeFrame(&tx_frame, 0)) {
-        if (tx_err_cnt < 0xFFFFFFFF) {
-            tx_err_cnt++;
-        }
+    if (!write_frame(tx_frame)) {
         return false;
     }
     return true;
@@ -687,10 +747,7 @@ bool CANManager::update_position_limits(float x_contact_point_min, float x_conta
     tx_frame.identifier = 0x300 + (AxisFrameTypesLS::POSITION_LIMITS << 4) + own_axis_index;
     memcpy(tx_frame.data, &(axis_states[own_axis_index].position_limits), sizeof(PositionLimits));
     tx_frame.data_length_code = sizeof(PositionLimits);
-    if (!ESP32Can.writeFrame(&tx_frame, 0)) {
-        if (tx_err_cnt < 0xFFFFFFFF) {
-            tx_err_cnt++;
-        }
+    if (!write_frame(tx_frame)) {
         return false;
     }
     return true;
@@ -706,10 +763,7 @@ bool CANManager::update_function_id(FunctionID function_id) {
     tx_frame.identifier = 0x300 + (AxisFrameTypesLS::FUNCTION_ID << 4) + own_axis_index;
     memcpy(tx_frame.data, &(axis_states[own_axis_index].function_id), sizeof(FunctionID));
     tx_frame.data_length_code = sizeof(FunctionID);
-    if (!ESP32Can.writeFrame(&tx_frame, 0)) {
-        if (tx_err_cnt < 0xFFFFFFFF) {
-            tx_err_cnt++;
-        }
+    if (!write_frame(tx_frame)) {
         return false;
     }
     return true;
@@ -879,11 +933,7 @@ void CANManager::send_ping_frame(uint32_t now) {
         CanFrame tx_frame = {};
         tx_frame.identifier = 0x7FE;
         tx_frame.data_length_code = 0;
-        if (!ESP32Can.writeFrame(&tx_frame, 0)) {
-            if (tx_err_cnt < 0xFFFFFFFF) {
-                tx_err_cnt++;
-            }
-        }
+        write_frame(tx_frame);
     }
 }
 
@@ -920,10 +970,7 @@ bool CANManager::send_abs_trigger(const FFBAction &action) {
     CanFrame tx_frame = {};
     tx_frame.identifier = 0x200 + (FFBFrameTypes::ABS << 4) + action.function_id;
     tx_frame.data_length_code = 0;
-    if (!ESP32Can.writeFrame(&tx_frame, 0)) {
-        if (tx_err_cnt < 0xFFFFFFFF) {
-            tx_err_cnt++;
-        }
+    if (!write_frame(tx_frame)) {
         return false;
     }
     return true;
@@ -940,33 +987,18 @@ bool CANManager::send_flight_ffb(const FFBAction &action) {
     tx_frame.identifier = 0x200 + (FFBFrameTypes::FLIGHT_FFB << 4) + action.function_id;
     tx_frame.data_length_code = sizeof(payload);
     memcpy(tx_frame.data, &payload, sizeof(payload));
-    bool base_ok = ESP32Can.writeFrame(&tx_frame, 0);
-    if (!base_ok) {
-        if (tx_err_cnt < 0xFFFFFFFF) {
-            tx_err_cnt++;
-        }
-    }
+    bool base_ok = write_frame(tx_frame);
     CanFrame load_frame = {};
     load_frame.identifier = 0x200 + (FFBFrameTypes::FLIGHT_FFB_LOAD << 4) + action.function_id;
     load_frame.data_length_code = sizeof(load_payload);
     memcpy(load_frame.data, &load_payload, sizeof(load_payload));
-    bool load_ok = ESP32Can.writeFrame(&load_frame, 0);
-    if (!load_ok) {
-        if (tx_err_cnt < 0xFFFFFFFF) {
-            tx_err_cnt++;
-        }
-    }
+    bool load_ok = write_frame(load_frame);
     FlightFfbVibPayload vib_payload = pack_flight_ffb_vib(action.function.flight_ffb);
     CanFrame vib_frame = {};
     vib_frame.identifier = 0x200 + (FFBFrameTypes::FLIGHT_VIB << 4) + action.function_id;
     vib_frame.data_length_code = sizeof(vib_payload);
     memcpy(vib_frame.data, &vib_payload, sizeof(vib_payload));
-    bool vib_ok = ESP32Can.writeFrame(&vib_frame, 0);
-    if (!vib_ok) {
-        if (tx_err_cnt < 0xFFFFFFFF) {
-            tx_err_cnt++;
-        }
-    }
+    bool vib_ok = write_frame(vib_frame);
     return base_ok && load_ok && vib_ok;
 }
 

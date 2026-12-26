@@ -20,7 +20,8 @@ protobuf message and sends it over USB.
 - [Plan 30 §10.1](30_input_controller.md): nanopb static-union concern; `Message_size` must stay 987.
 - Commit 4d2d76cf: plugin UI threading rules (latest-value slots, timer-drained, no `Dispatcher.Invoke` from reader threads).
 
-**Status:** decided, 2026-12-26. No code yet.
+**Status:** decided, 2026-12-26. Phase 0 implemented in firmware 0.4.16 (build +
+native tests only; hardware measurement pending, see §4.5).
 
 **Decisions (user, 2026-12-26; the open questions in §10 are answered as proposed):**
 - "raw" = the load-cell value **before** spike rejection and the median-of-3
@@ -385,6 +386,80 @@ TWAI does not receive its own frames, so the gateway counts its own TX
 `LogOutput::printf_local` (local USB only, never CAN), so the axis loop runtime
 can be read before streaming exists.
 
+### 4.5 Phase 0 as built (0.4.16) and how to get the numbers
+
+**Firmware.**
+- `ESP32/include/BusStats.h` (pure, native-tested in `test_bus_stats_native`):
+  ID classification, per-frame bit time from the DLC (`47 + 8n` nominal,
+  `+ ⌊(33 + 8n) / 4⌋` stuff bits worst case, so 111/135 bits at 8 B and 47/55
+  for the 0-byte ping), the load formula, and `Counters`: relaxed atomic adds
+  per frame, `take()` swaps every counter with 0 (snapshot and reset).
+  The namespace is `BusStats` because nanopb already defines a global
+  `CanBusStats` struct.
+- `CANManager`: every received frame is counted in `process()` (gateway only, so
+  the axes' physics loops pay nothing); every own transmission goes through a
+  new `write_frame()` helper or, for ISO-TP, the `isotp_user_send_can` shim.
+  `take_bus_stats()` adds the TWAI driver counters as deltas
+  (`twai_get_status_info()`: a spinlock-protected struct copy, no blocking).
+  A counter that goes backwards (driver reinstalled by `restart()`/`recover()`)
+  counts from 0.
+- `CommManager::update_can_bus_stats()`: snapshot every 1 s on
+  `CommManagerTask`, sent only while `DiyUsb::host_connected()`. It reuses
+  `_state_message`, so no second `Message` sits on the stack.
+- `CycleTimer` prints via `LogOutput::printf_local`: runtime avg/max and period
+  avg over 1000 loops. It shows on the axis's **own** USB only (never over CAN).
+  It is still gated by `DEBUG_INFO_0_CYCLE_TIMER`, and **the plugin has no
+  control for `debug_flags`**, so it can't be switched on from the UI yet.
+  Phase 1's `loop_us` byte covers the streaming axis; a non-streaming axis needs
+  that control or a temporary build with the bit preset.
+- `RTDebugOutput` itself stays until phase 4, as scheduled (only `CycleTimer`
+  was moved off it).
+
+**Deviations from the §4.4 message** (`Message` field 17, `CanBusStats_size`
+226 B, `Message_size` still 987):
+- `other_frames` means unknown IDs only. Own DDS sync and ping have their own
+  fields, `dds_frames` = 18 and `ping_frames` = 19.
+- Added fields:
+  - 17 `load_nominal_permille`;
+  - 20 `own_tx_frames` and 21 `isotp_tx_frames`, the gateway's own load;
+  - 22 `bus_errors`, 23 `rx_overrun` (hardware FIFO, unlike `rx_missed`, which
+    is the driver queue), 24 `tx_failed`;
+  - 25 `rx_drain_max`: the most frames read in one `process()` call, where 40
+    is the per-call cap;
+  - 26 `rx_poll_gap_max_us`: the longest gap between CAN polls. It measures the
+    §10 risk directly;
+  - 27/28 `tec`/`rec`.
+- `tx_dropped` counts every own frame the full TX queue refused, ISO-TP
+  included, rather than the `tx_err_cnt` delta, which misses ISO-TP.
+- `hs_frames_per_axis` has 8 entries (`MAX_AXES_COUNT` = 8), always sent.
+- The §5 table's nominal load for scenario A (29.9 %) is 29.8 % by the
+  formula; the worst-case figures match.
+
+**Plugin.** The System tab's Gateway column has a **CAN Bus** block. It
+shows the worst/nominal load, frames/s total and per class, HS frames/s per
+axis, and the max poll gap and drain. Below that is one line with the non-zero
+problem counters: orange-red for lost frames, orange for bus errors or load
+above 70 %. A warning goes to the log right away when the load passes 70 % or
+frames are lost, then at most every 30 s while it lasts. **Copy** puts the
+latest interval, the highest-load interval of the session, and the session
+totals on the clipboard as text.
+
+**Steps for the user to collect the numbers:**
+1. Flash 0.4.16 to the gateway. The axes don't need it for the stats; they can
+   follow later with "Update axes from gateway". Install the plugin DLL,
+   restart SimHub and connect the gateway.
+2. Check that the **CAN Bus** block in System → Gateway updates every second.
+3. Idle, 60 s: press **Copy** and paste the text (bench #1 baseline).
+4. Start a sim session with FFB active (the flight/heli profile you normally
+   use), fly for at least 2 minutes with active control inputs, then press
+   **Copy** and paste it. The "peak" section is the worst second of that run.
+   `ffb_frames` gives the real FFB rate that §5 assumes to be 180/s.
+5. If possible, also upload a function config during the session and copy
+   again. That shows an ISO-TP burst on top of the FFB load.
+6. Report any warning lines from the log (`CAN: load ...`).
+
+After that, update the §5 table and the phase 0 exit criteria.
+
 ---
 
 ## 5. Bus load budget
@@ -393,6 +468,48 @@ Standard 11-bit frame with 8 data bytes: 108 bits + 3 IFS = **111 bits
 nominal**. The stuffed region (SOF…CRC) is 98 bits, so at most ⌊97/4⌋ = 24
 stuff bits, giving **135 bits worst case**. That is 111–135 µs at 1 Mbit/s.
 The 0-byte ping is 47–55 bits.
+
+### 5.1 Measured on the user's rig (phase 0, gateway 0.4.16, 2026-12-26)
+
+Six axes (1 and 3 linked), one gateway, `CanBusStats` copied from the plugin:
+
+| Situation | Frames/s total | HS | FFB | ISO-TP | Own TX | Load nominal | Load worst |
+|---|---|---|---|---|---|---|---|
+| Idle (no sim) | 2 123 | 2 015 | 0 | 0 | 104 | 23.5 % | 28.6 % |
+| Flight with FFB, active inputs | 2 409 | 1 939 | **360** | 0 | 462 | 26.2 % | 31.8 % |
+| Worst second of the session (ISO-TP burst) | 2 510 | 2 019 | 0 | 374 | 251 | 27.4 % | **33.3 %** |
+
+- **No losses at all** over 384 s: `rx_missed`, `rx_overrun`, `tx_dropped`,
+  `tx_failed`, `bus_errors` all 0, TEC/REC 0. `arb_lost` 1–2/s idle, 16–27/s
+  with FFB (the gateway's own FFB traffic competes): normal.
+- **The gateway keeps up:** `rx_poll_gap_max_us` ≤ 5 ms (danger above ~13 ms),
+  `rx_drain_max` ≤ 11 (cap 40). The shared CAN-read/USB-write task (§4) did not
+  lose frames on this rig; a stalled PC could still, and the counters would show it.
+- **`usb_dropped` 359** in the session total but 0 in every copied interval and
+  unchanged during the flight: a one-off burst while the plugin was connecting.
+- **FFB is 360 frames/s**, twice the assumed 180.
+- **Axis loops run at ~806–873 Hz, not 1 kHz:** HS per axis was 806–873/s for
+  the linked axes (full rate = one frame per loop) and 81–87/s for unlinked
+  ones (every 10th loop), lower under FFB (806) than idle (873). The pedal loop
+  is slower than the 1000 SPS ADC, so samples are skipped and dt varies: relevant
+  for the filter study (Plan-15 / load-cell work) and a reason to make the
+  `CycleTimer` switchable from the plugin (it needs `debug_flags`, which the
+  plugin can't set yet).
+
+Streaming budget recomputed from the measured flight baseline (31.8 % worst; a
+streamed raw frame per loop ≈ 810 frames/s, full rate on an unlinked axis adds
+≈ 725 frames/s; 135 µs per frame worst case):
+
+| Scenario | Added frames/s | Load worst (flight) | Load worst (+ ISO-TP burst) |
+|---|---|---|---|
+| **C** raw on one linked axis | ~810 | ~43 % | ~44 % |
+| **B** full rate + raw on one unlinked axis | ~1 535 | ~53 % | ~54 % |
+| **D** raw on both linked axes | ~1 620 | ~54 % | ~55 % |
+| **E** full rate + raw on two unlinked axes | ~3 070 | ~73 % | ~75 % → refused |
+
+The recommendation below stands: 2 axes, 70 % cap; B, C, D allowed, E refused.
+
+### 5.2 Pre-measurement estimate (kept for reference)
 
 Baseline assumptions (phase 0 replaces them with measurements):
 - DDS sync 100/s and ping 10/s;
@@ -549,7 +666,7 @@ Phase 5 may add a decimated 2 s rolling plot of raw vs Kalman.
 
 | Phase | Content | Exit criteria |
 |---|---|---|
-| **0** | `CanBusStats` (gateway, 1 Hz) + plugin shows/logs it; `CycleTimer` → `printf_local` | real frame counts and worst-case load for the user's rig; FFB rate known; §5 table updated |
+| **0** | `CanBusStats` (gateway, 1 Hz) + plugin shows/logs it; `CycleTimer` → `printf_local` | real frame counts and worst-case load for the user's rig; FFB rate known; §5 table updated. **Done in 0.4.16; measured on hardware 2026-12-26 (§5.1): 31.8 % flight / 33.3 % peak, no losses, FFB 360/s.** |
 | **1** | proto (`DebugStreamRequest`, capability bit); axis: lease, full-rate override, `0x780+a` frame, skip logic, `last_unfiltered_kg()`, RX early reject; native tests | bench #3 with streams forced on; `CanBusStats.debug_frames` ≈ 1000/s; native tests green |
 | **2** | gateway: `DebugRelay` + `DebugRelayTask`, `DebugSampleBatch`, admission, DTR/OTA stops; native tests | batches reach the plugin (counted in a raw-frame log); `usb_dropped_frames` = 0 over 60 s with 2 streams |
 | **3** | plugin: receive, recorder + CSV writer thread, lease timer, UI panel | bench #1–#8 pass |
