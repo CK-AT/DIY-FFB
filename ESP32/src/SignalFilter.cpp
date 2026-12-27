@@ -1,20 +1,9 @@
 #include "SignalFilter.h"
 
+#include <Arduino.h>  // micros(); came in through Kalman.h before
+
 KalmanFilter::KalmanFilter(float variance_estimate) : _time_last_observation(micros()), _variance_estimate(variance_estimate) {
-    // evolution matrix. Size is <Nstate,Nstate>
-    _kalman.F = {(float)1.0, 0.0, 0.0, (float)1.0};
-
-    // command matrix.  Size is <Nstate,Ncom>
-    _kalman.B = {1.0, 0.0};
-
-    // measurement matrix. Size is <Nobs,Nstate>
-    _kalman.H = {1.0, 0.0};
-
-    // model covariance matrix. Size is <Nstate,Nstate>
-    _kalman.Q = {1.0, 0.0, 0.0, 1.0};
-
-    // measurement covariance matrix. Size is <Nobs,Nobs>
-    _kalman.R = {variance_estimate};
+    // state and covariance start at 0, as with the KALMAN<> template before
 }
 
 // Model noise q (white-noise acceleration, (kg/s^2)^2) for the constant-velocity
@@ -31,33 +20,16 @@ float KalmanFilter::model_noise(float bandwidth_hz) const {
 }
 
 float KalmanFilter::filtered_value(float observation, float command, float bandwidth_hz) {
-    // obtain time
     unsigned long current_time = micros();
     unsigned long elapsed_time = current_time - _time_last_observation;
-    const float q = model_noise(bandwidth_hz);
     if (elapsed_time < 1) {
         elapsed_time = 1;
     }
     _time_last_observation = current_time;
-
-    // update state transition and system covariance matrices
-    float delta_t = ((float)elapsed_time) / 1000000.0f;  /// 1000000.0f; // convert to seconds
-    float delta_t_pow2 = delta_t * delta_t;
-    float delta_t_pow3 = delta_t_pow2 * delta_t;
-    float delta_t_pow4 = delta_t_pow2 * delta_t_pow2;
-
-    _kalman.F = {(float)1.0, delta_t, 0.0, (float)1.0};
-
-    _kalman.B = {1.0, 0.0};
-
-    float k_q_11 = q * (float)0.5f * delta_t_pow3;
-    _kalman.Q = {q * (float)0.25f * delta_t_pow4, k_q_11, k_q_11, q * delta_t_pow2};
-
-    // APPLY KALMAN FILTER
-    _kalman.update({observation}, {command});
-    return _kalman.x(0, 0);
+    const float delta_t = ((float)elapsed_time) * 1.0e-6f;  // s
+    return _cv.update(observation, command, delta_t, model_noise(bandwidth_hz), _variance_estimate);
 }
 
 float KalmanFilter::change_velocity() {
-    return _kalman.x(0, 1) / 1.0f;
+    return _cv.x1;
 }

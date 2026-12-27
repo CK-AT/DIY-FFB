@@ -1,6 +1,6 @@
 #pragma once
 
-#include <Kalman.h>
+#include "KalmanCV.h"
 
 static constexpr int k_n_obs = 1;    // 1 filter input:   observed value
 static constexpr int k_n_state = 2;  // 2 filter outputs: change & velocity
@@ -8,7 +8,7 @@ static constexpr int k_n_com = 1;    // Number of commands, u vector
 
 class KalmanFilter {
     private:
-        KALMAN<k_n_state, k_n_obs, k_n_com> _kalman;
+        KalmanCV _cv;
         unsigned long _time_last_observation;
         float _variance_estimate;  // R, measurement noise variance (kg^2)
         float model_noise(float bandwidth_hz) const;

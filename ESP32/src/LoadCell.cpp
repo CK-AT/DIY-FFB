@@ -2,7 +2,9 @@
 
 #include <ADS1256.h>
 #include <SPI.h>
+#include <hal/gpio_ll.h>
 #include <math.h>
+#include <soc/gpio_struct.h>
 
 #include "LogOutput.h"
 #include "Main.h"
@@ -69,11 +71,7 @@ class LoadCellADC {
                 return false;
             }
             float conv = calc_conversion_factor(cfg);
-            if (fabs(conv) > 0.01f) {
-                adc.setConversionFactor(conv);
-            } else {
-                adc.setConversionFactor(1.0f);
-            }
+            set_conversion(fabs(conv) > 0.01f ? conv : 1.0f);
 
             // Select the input pair ONCE. setChannel() writes MUX and then sends
             // SYNC + WAKEUP, which restarts the conversion and the digital filter.
@@ -95,9 +93,38 @@ class LoadCellADC {
             return adc;
         }
 
+        // Keeps the library's conversion factor and our own pre-multiplied scale
+        // (read_kg_fast) in step.
+        void set_conversion(float conv) {
+            adc.setConversionFactor(conv);
+            // = ADS1256::readCurrentChannel(): (code / 0x7FFFFF) * (2 VREF / PGA) * conv, PGA 64
+            _kg_per_count = (2.0f * k_adc_vref / 64.0f) / 8388607.0f * conv;
+        }
+
+        // RDATA read of the current conversion. Same bus sequence as
+        // ADS1256::readCurrentChannel() (CS low, RDATA, t6 = 50 tCLKIN = 6.25 us at
+        // 8 MHz, 3 data bytes, CS high), but the data bytes as one SPI transfer, CS
+        // via the GPIO register and the scale pre-multiplied: the library's 4 single
+        // byte transfers, digitalWrite and float division made the "adc" section of
+        // the axis loop ~80-90 us for ~23 us of bus time. The SPI transaction stays
+        // open from initSpi() (only this device on the bus).
+        float read_kg_fast() {
+            static const uint8_t k_zero[3] = {0, 0, 0};
+            uint8_t rx[3];
+            gpio_ll_set_level(&GPIO, (gpio_num_t)PIN_CS, 0);
+            SPI.transfer(ADS1256_CMD_RDATA);
+            delayMicroseconds(7);
+            SPI.transferBytes(k_zero, rx, 3);
+            gpio_ll_set_level(&GPIO, (gpio_num_t)PIN_CS, 1);
+            int32_t code = ((int32_t)rx[0] << 16) | ((int32_t)rx[1] << 8) | (int32_t)rx[2];
+            if (code & 0x00800000) code |= (int32_t)0xFF000000;  // sign-extend 24 bit
+            return (float)code * _kg_per_count;
+        }
+
     private:
         ADS1256 adc;
         bool initialized = false;
+        float _kg_per_count = 0.0f;
 };
 
 LoadCellADC &adc_instance() {
@@ -114,7 +141,6 @@ bool LoadCellAds1256::begin() const {
 
 void LoadCellAds1256::set_loadcell_rating(uint8_t load_cell_rating_u8) {
     if (!begin()) return;
-    ADS1256 &adc = adc_instance().ref();
     float original_conversion_factor = calc_conversion_factor(_cfg);
 
     float updated_conversion_factor = 1.0f;
@@ -123,7 +149,7 @@ void LoadCellAds1256::set_loadcell_rating(uint8_t load_cell_rating_u8) {
     }
     LogOutput::printf("ADS1256: Updating conversion factor (%.3f -> %.3f)", original_conversion_factor, updated_conversion_factor);
 
-    adc.setConversionFactor(updated_conversion_factor);
+    adc_instance().set_conversion(updated_conversion_factor);
     _cfg.loadcell_rating_kg = load_cell_rating_u8;
 }
 
@@ -134,8 +160,7 @@ LoadCellAds1256::LoadCellAds1256(const LoadCellConfig &cfg)
 
 bool LoadCellAds1256::try_get_reading_kg(float &reading_kg) const {
     if (!begin()) return false;
-    ADS1256 &adc = adc_instance().ref();
-    float raw = adc.readCurrentChannel() - _zero_point;
+    float raw = adc_instance().read_kg_fast() - _zero_point;
     _last_unfiltered = raw;  // Plan 32: the debug stream's "raw" value
     reading_kg = filter_reading(raw);
     return true;
