@@ -16,6 +16,7 @@
 #include "Arduino.h"
 #include "esp_ota_ops.h"
 #include "esp_task_wdt.h"
+#include "esp_timer.h"
 #include "ConfigManager.h"
 #include "IFunction.h"
 #include "Physics.h"
@@ -608,21 +609,22 @@ void physics_task_func(void *pv_parameters) {
     // the axes completing only ~806-873 loops/s although the ADS1256 converts at
     // 1000 SPS and every DRDY notifies this task. Each lost DRDY is a lost sample
     // (the ADC overwrites it) and a longer, irregular dt. Count the two ways a
-    // sample can be lost and time the loop's sections; report one line over CAN
-    // every 10 s, only when samples were lost or the loop ran long; and on demand
-    // (AxisAction.report_loop_timing) for the window so far.
+    // sample can be lost and time the loop's sections. Reported only on demand
+    // (AxisAction.report_loop_timing, plugin "Report Loop Timing"), covering the
+    // time since the previous report (since boot for the first one). Sums are
+    // 64-bit: at ~470 us x 1041/s a 32-bit sum would wrap after ~2.5 h.
     struct LoopStats {
         uint32_t done = 0, missed = 0, sem_skip = 0;
-        uint32_t sum_adc = 0, max_adc = 0, sum_can = 0, max_can = 0;
-        uint32_t sum_phys = 0, max_phys = 0, sum_rest = 0, max_rest = 0;
-        uint32_t sum_total = 0, max_total = 0;
-        uint32_t window_start_us = 0;
+        uint64_t sum_adc = 0, sum_can = 0, sum_phys = 0, sum_rest = 0, sum_total = 0;
+        uint32_t max_adc = 0, max_can = 0, max_phys = 0, max_rest = 0, max_total = 0;
+        // "rest" split up (0.4.20): filter/static balance before CAN, sled position
+        // calc after physics, servo command, debug output + force/position broadcast
+        uint64_t sum_flt = 0, sum_sled = 0, sum_servo = 0, sum_tx = 0;
+        uint32_t max_flt = 0, max_sled = 0, max_servo = 0, max_tx = 0;
+        int64_t window_start_us = 0;
     };
     static LoopStats ls;
-    static constexpr uint32_t k_loop_report_us = 10000000;
-    // One ADC data period at 1041 SPS (8 MHz clock); longer only delays the next sample.
-    static constexpr uint32_t k_loop_long_us = 960;
-    auto acc = [](uint32_t &sum, uint32_t &mx, uint32_t v) {
+    auto acc = [](uint64_t &sum, uint32_t &mx, uint32_t v) {
         sum += v;
         if (v > mx) mx = v;
     };
@@ -727,8 +729,10 @@ void physics_task_func(void *pv_parameters) {
         x_sled = config_manager.calc_sled_position(x_contact_servo);
 
         config_manager.release_config_semaphore();
+        const uint32_t t_loop_sled = micros();
 
         servo->move_to(x_sled);
+        const uint32_t t_loop_servo = micros();
 
         // #define DEBUG_FILTER
         if (debug_flags & DEBUG_INFO_0_LOADCELL_READING) {
@@ -752,25 +756,33 @@ void physics_task_func(void *pv_parameters) {
             acc(ls.sum_phys, ls.max_phys, t_loop_phys - t_loop_can1);
             // "rest" = filter/static balance before CAN + sled/servo/broadcast after physics
             acc(ls.sum_rest, ls.max_rest, (t_loop_can0 - t_loop_adc) + (t_loop_end - t_loop_phys));
+            acc(ls.sum_flt, ls.max_flt, t_loop_can0 - t_loop_adc);
+            acc(ls.sum_sled, ls.max_sled, t_loop_sled - t_loop_phys);
+            acc(ls.sum_servo, ls.max_servo, t_loop_servo - t_loop_sled);
+            acc(ls.sum_tx, ls.max_tx, t_loop_end - t_loop_servo);
             acc(ls.sum_total, ls.max_total, t_loop_end - t_loop0);
-            if (ls.window_start_us == 0) ls.window_start_us = t_loop_end;
-            const uint32_t window = t_loop_end - ls.window_start_us;
-            const bool on_demand = loop_report_requested;
-            if (window >= k_loop_report_us || (on_demand && window > 0)) {
+            const int64_t now_us = esp_timer_get_time();
+            if (ls.window_start_us == 0) ls.window_start_us = now_us;
+            const uint64_t window = (uint64_t)(now_us - ls.window_start_us);
+            if (loop_report_requested && window > 0) {
                 loop_report_requested = false;
-                if (on_demand || ls.missed > 0 || ls.sem_skip > 0 || ls.max_total > k_loop_long_us) {
-                    const uint32_t n = ls.done ? ls.done : 1;
-                    LogOutput::printf("Loop %lu.%lus: %luHz miss %lu sem %lu | us avg/max adc %lu/%lu can %lu/%lu phys %lu/%lu rest %lu/%lu tot %lu/%lu",
-                                      (unsigned long)(window / 1000000), (unsigned long)(window / 100000 % 10), (unsigned long)((uint64_t)ls.done * 1000000 / window),
-                                      (unsigned long)ls.missed, (unsigned long)ls.sem_skip,
-                                      (unsigned long)(ls.sum_adc / n), (unsigned long)ls.max_adc,
-                                      (unsigned long)(ls.sum_can / n), (unsigned long)ls.max_can,
-                                      (unsigned long)(ls.sum_phys / n), (unsigned long)ls.max_phys,
-                                      (unsigned long)(ls.sum_rest / n), (unsigned long)ls.max_rest,
-                                      (unsigned long)(ls.sum_total / n), (unsigned long)ls.max_total);
-                }
+                const uint32_t n = ls.done ? ls.done : 1;
+                LogOutput::printf("Loop %lu.%lus: %luHz miss %lu sem %lu | us avg/max adc %lu/%lu can %lu/%lu phys %lu/%lu rest %lu/%lu tot %lu/%lu",
+                                  (unsigned long)(window / 1000000), (unsigned long)(window / 100000 % 10), (unsigned long)((uint64_t)ls.done * 1000000 / window),
+                                  (unsigned long)ls.missed, (unsigned long)ls.sem_skip,
+                                  (unsigned long)(ls.sum_adc / n), (unsigned long)ls.max_adc,
+                                  (unsigned long)(ls.sum_can / n), (unsigned long)ls.max_can,
+                                  (unsigned long)(ls.sum_phys / n), (unsigned long)ls.max_phys,
+                                  (unsigned long)(ls.sum_rest / n), (unsigned long)ls.max_rest,
+                                  (unsigned long)(ls.sum_total / n), (unsigned long)ls.max_total);
+                // second line: LogMessage.msg is limited to 140 characters
+                LogOutput::printf("Loop rest: us avg/max flt %lu/%lu sled %lu/%lu servo %lu/%lu tx %lu/%lu",
+                                  (unsigned long)(ls.sum_flt / n), (unsigned long)ls.max_flt,
+                                  (unsigned long)(ls.sum_sled / n), (unsigned long)ls.max_sled,
+                                  (unsigned long)(ls.sum_servo / n), (unsigned long)ls.max_servo,
+                                  (unsigned long)(ls.sum_tx / n), (unsigned long)ls.max_tx);
                 ls = LoopStats{};
-                ls.window_start_us = t_loop_end;
+                ls.window_start_us = now_us;
             }
         }
 
