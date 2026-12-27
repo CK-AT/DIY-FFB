@@ -165,6 +165,12 @@ bool LoadCellAds1256::set_zero_point(uint32_t sample_count) {
     LogOutput::printf(" -> offset = %.3f", loadcell_offset);
 
     _zero_point = loadcell_offset;
+    // The readings jump by the offset now; restart the plausibility gate so it does
+    // not hold the pre-zero value. With an offset > k_max_jump_kg (axis 2: -9.4 kg)
+    // it held 3 samples, which then landed in estimate_variance() and inflated the
+    // noise estimate (0.27 instead of ~0.1 kg^2) and with it the Kalman R (0.4.29-0.4.32).
+    _have_accepted = false;
+    _held = 0;
     return true;
 }
 
