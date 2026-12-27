@@ -624,6 +624,9 @@ void physics_task_func(void *pv_parameters) {
         int64_t window_start_us = 0;
     };
     static LoopStats ls;
+    // Runtime of the previous iteration (t_loop0 -> t_loop_end, the same span as
+    // LoopStats "tot"): the debug stream's loop_us byte (Plan 32 §2.3).
+    uint32_t prev_loop_us = 0;
     auto acc = [](uint64_t &sum, uint32_t &mx, uint32_t v) {
         sum += v;
         if (v > mx) mx = v;
@@ -748,8 +751,17 @@ void physics_task_func(void *pv_parameters) {
 
         comm_manager.send_force_and_position(f_contact_point, x_contact_point);
 
+        // Plan 32 debug stream: one 0x780+axis frame right after F&P (same TX
+        // FIFO, so the gateway always sees F&P n before raw n). Non-blocking.
+        if (comm_manager.debug_raw_enabled()) {
+            float raw = load_cell->last_unfiltered_kg();
+            if (axis_cfg->b_loadcell_inverted) raw = -raw;  // same sign as load_cell_reading
+            comm_manager.send_debug_raw(raw, filtered_reading, prev_loop_us);
+        }
+
         {
             const uint32_t t_loop_end = micros();
+            prev_loop_us = t_loop_end - t_loop0;
             ls.done++;
             acc(ls.sum_adc, ls.max_adc, t_loop_adc - t_loop0);
             acc(ls.sum_can, ls.max_can, t_loop_can1 - t_loop_can0);

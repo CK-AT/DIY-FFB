@@ -170,6 +170,7 @@ namespace DiyFfb
             if (info.SourceCase == DeviceInfo.SourceOneofCase.AxisId)
             {
                 axisInfoUtc[info.AxisId] = now;
+                OnAxisCapabilities(info.AxisId, info.Capabilities);  // Plan 32 debug stream gate
                 axesSeenForOta.Add(info.AxisId);
                 gatewayOta?.OnDeviceInfo(info.AxisId, info.FwVersion, info.UptimeS, info.RolledBack, now);
             }

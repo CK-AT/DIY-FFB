@@ -26,6 +26,7 @@ class LoadCellAds1256 {
         mutable uint8_t _recent_count = 0;
         mutable uint8_t _recent_idx = 0;
         mutable float _last_filtered = 0.0f;
+        mutable float _last_unfiltered = 0.0f;
 
     public:
         explicit LoadCellAds1256(const LoadCellConfig &cfg = LoadCellConfig());
@@ -43,5 +44,10 @@ class LoadCellAds1256 {
         }
         float get_standard_deviation_estimate() const {
             return _standard_deviation_estimate;
+        }
+        // Last reading before spike rejection and the median-of-3, zero point
+        // subtracted, not sign-corrected (Plan 32 debug stream "raw").
+        float last_unfiltered_kg() const {
+            return _last_unfiltered;
         }
 };

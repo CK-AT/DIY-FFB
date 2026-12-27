@@ -20,8 +20,10 @@ protobuf message and sends it over USB.
 - [Plan 30 §10.1](30_input_controller.md): nanopb static-union concern; `Message_size` must stay 987.
 - Commit 4d2d76cf: plugin UI threading rules (latest-value slots, timer-drained, no `Dispatcher.Invoke` from reader threads).
 
-**Status:** decided, 2026-12-26. Phase 0 implemented in firmware 0.4.16 (build +
-native tests only; hardware measurement pending, see §4.5).
+**Status:** decided, 2026-12-26. Phase 0 implemented in firmware 0.4.16 and
+measured on hardware (§5.1). **Phases 1-3 implemented 2026-12-27 in firmware
+0.4.23 + plugin (build + native tests only; bench tests §8 pending), see §4.6.**
+One stream at a time (user decision 2026-12-27, replaces "at most 2" below).
 
 **Decisions (user, 2026-12-26; the open questions in §10 are answered as proposed):**
 - "raw" = the load-cell value **before** spike rejection and the median-of-3
@@ -459,6 +461,73 @@ totals on the clipboard as text.
 6. Report any warning lines from the log (`CAN: load ...`).
 
 After that, update the §5 table and the phase 0 exit criteria.
+
+### 4.6 Phases 1-3 as built (firmware 0.4.23, 2026-12-27)
+
+**Changes against the text above (they win):**
+- **One stream at a time** (user, 2026-12-27). `DebugStream::kMaxStreams = 1`,
+  the relay has one slot. A start request for a second axis is **refused**
+  (not replaced): gateway log line "axis N refused: axis M is streaming", bit in
+  `CanBusStats.debug_refused_axes`, and the plugin stops its recording. The
+  70 % check stays as a safety net. Scenarios D/E of §5 no longer exist.
+- **The loop runs at 1041 Hz** (0.4.18 fixed the ADC restart; ADS1256 DRATE 1000
+  = 1041.7 SPS, period 960 µs). A stream is ~1042 frames/s; full rate on an
+  unlinked axis adds ~938 F&P/s (1042 − 104). `sample_period_us` = 960.
+- **Proto numbers:** `AxisAction.debug_stream = 11` (10 is `report_loop_timing`),
+  `Message.debug_sample_batch = 16`, `DEVICE_CAPABILITY_DEBUG_STREAM = 8`.
+  `AxisAction_size` 13, `DebugSampleBatch_size` 359, **`Message_size` still 987**.
+  Batch stays at 20 records (320 B), no reduction was needed.
+- **`loop_us`** is the previous iteration's `t_loop0 → t_loop_end` (the same span
+  as the "Loop" report's `tot`), from the existing loop diagnostics; no new timer.
+- **Admission load increment** uses the measured HS rate of the requested axis
+  from the last `CanBusStats` second: `frames = (full_rate ? max(0, 1042 − hs) : 0)
+  + (raw ? 1042 : 0)`, × 135 bit. Raw on a linked axis = +14.1 %, full rate + raw on
+  an unlinked axis = +26.7 % (31.8 % flight baseline → ~58.5 %). A renewal of the
+  running stream is always granted.
+- **No separate "Record" toggle:** Start = stream + CSV, Stop ends both (CSV only
+  in v1 anyway). The panel is in the System tab's Gateway column (below CAN Bus),
+  not in `AxisConfigControl`.
+- `DebugRelayTask` stack is 6 KB (not 4): `send_message_to_host()` keeps a ~1 KB
+  encode buffer on the stack. The relay's `Message` is a `CommManager` member.
+
+**Firmware.**
+- `ESP32/include/DebugStream.h` (pure, native-tested in `test_debug_stream_native`,
+  24 tests): int24 codec at 0.1 g/LSB with saturation, the 8-byte frame, the
+  axis lease (`DebugLease`: default 5 s, clamp 1–10 s, expiry exactly at the
+  deadline), the 5 % skip guard, `DebugRelay` (pairing, seq unwrap incl. long-gap
+  estimate from time, gap-closes-batch, 40 ms partial flush, ring of 8 with
+  drop-oldest), and `admission_refusal()`.
+- Axis: `LoadCellAds1256::last_unfiltered_kg()`; `CommManager` handles
+  `AxisAction.debug_stream` (lease under a spinlock, mirrored into two volatiles
+  the pedal loop reads), `send_force_and_position` sends every loop when
+  `_force_pos_full_rate || _debug_full_rate`, `send_debug_raw()` right after F&P
+  (skipped when `msgs_to_tx` > the F&P frame just queued; seq counts every loop).
+  Stops: request, lease expiry, gateway offline, OTA, >5 % skipped in 1 s (drops
+  raw only). Each start/stop/change is one log line with sent/skipped counts.
+- `CANManager`: axes drop `0x780–0x7BF` right after `readFrame`; the gateway
+  hands the streaming axis's F&P and raw frames to `CommManager::debug_sink`
+  (filtered by a volatile axis index first, so other axes cost one compare).
+- Gateway: admission in `gateway_debug_request()` (SerialManagerTask) before the
+  raw AxisAction is forwarded; stops are always forwarded. `DebugRelayTask`
+  (core 0, prio 1) ticks every 10 ms or on notify, sends one batch per FrameStream
+  acquisition. Stops on DTR loss (sends a stop AxisAction to the axis), on OTA
+  (STA or AP session), and frees its slot 1 s after its lease copy runs out.
+
+**Plugin.** `DebugStreamRecorder.cs` (decode, counters with `Interlocked`, one
+writer thread with a 64 KB `StreamWriter` flushed every second) and
+`DiyFfbPluginUI.DebugStream.cs` (panel, lease renewal every 2 s on a
+`System.Threading.Timer`; `WriteMessage` is serialised by `AsyncSerial`'s write
+lock). CSV: `%LocalAppData%\DiyFfbPlugin\debug_streams\axis{N}_{yyyyMMdd_HHmmss}.csv`,
+`#` header lines (time, axis, flags, gateway firmware, filter + noise scaling,
+`f_max_loadcell`, inverted), then the §6.2 columns. `raw_kg`/`kalman_kg` are empty
+for full-rate-only rows; `raw_valid` is `sat` when saturated; `gw_time_us` is the
+batch's first-sample arrival time. The variance estimate is not in the header
+(the firmware does not report it).
+
+**Still open (hardware):** bench #2–#3 and #5–#8 of §8 (#4 is now "second axis is
+refused"); the cost of `twai_get_status_info` per loop and of the RX early reject
+(`loop_us` / "Report Loop Timing" before vs. during a stream); FrameStream
+drops while batches hold the USB mutex (`usb_dropped_frames`).
 
 ---
 

@@ -139,6 +139,24 @@ class CANManager : public ICommChannel {
         void set_gateway_mode(bool enable) override {
             _is_gateway = enable;
         }
+        /* Debug streaming (Plan 32) */
+        // Axis: queue one RAW_LOAD_CELL frame (0x780 + own index). Skipped when the
+        // TX queue holds more than `allowed_pending` frames (the F&P frame queued
+        // just before it), so a debug frame losing arbitration never piles up in
+        // front of the axis's own F&P traffic.
+        enum class DebugTxResult : uint8_t { Sent, Skipped, Refused };
+        DebugTxResult send_debug_raw(const uint8_t *data, uint8_t len, uint32_t allowed_pending);
+        // Gateway: frames of the streaming axis (F&P and RAW_LOAD_CELL) are handed
+        // to the sink from the CAN read path. kind: 0 = F&P, 1 = raw.
+        typedef void (*DebugSink)(void *ctx, uint8_t kind, uint8_t axis_idx, const uint8_t *data, uint8_t dlc, uint32_t now_us);
+        void set_debug_sink(DebugSink sink, void *ctx) {
+            _debug_sink_ctx = ctx;
+            _debug_sink = sink;
+        }
+        // Axis index whose frames go to the sink, 0xFF = none (no sink call at all).
+        void set_debug_axis(uint8_t axis_idx) {
+            _debug_axis = axis_idx;
+        }
 
     protected:
         static void task_func(void *pv_parameters) {
@@ -219,4 +237,7 @@ class CANManager : public ICommChannel {
         OnAxisPayload on_axis_payload = nullptr;
         OnAxisStateChange on_axis_state_change = nullptr;
         OnGatewayStateChange on_gateway_state_change = nullptr;
+        DebugSink _debug_sink = nullptr;
+        void *_debug_sink_ctx = nullptr;
+        volatile uint8_t _debug_axis = 0xFF;
 };

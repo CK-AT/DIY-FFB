@@ -230,6 +230,7 @@ namespace DiyFfb
             };
             stateUiTimer.Tick += OnStateUiTimerTick;
             stateUiTimer.Start();
+            InitDebugStreamUi();
 
             UpdateUploadButtonLabels();
             InitializeLogSourceFilters();
@@ -2704,6 +2705,10 @@ namespace DiyFfb
                 case Message.PayloadOneofCase.CanBusStats:
                     Volatile.Write(ref pendingCanBusStats, msg.CanBusStats);
                     return;
+                // Plan 32 debug stream, ~52 batches/s: counters + writer queue only.
+                case Message.PayloadOneofCase.DebugSampleBatch:
+                    debugStreamRecorder.OnBatch(msg.DebugSampleBatch);
+                    return;
                 // Log lines are batched into the UI by stateUiTimer (see EnqueueUiLog).
                 case Message.PayloadOneofCase.AxisLogMessage:
                 {
@@ -2752,6 +2757,7 @@ namespace DiyFfb
             }
 
             UpdateCanBusStatsUi(Interlocked.Exchange(ref pendingCanBusStats, null));
+            UpdateDebugStreamUi();
 
             TickGatewayOta();
             FlushPendingUiLogs();
@@ -2775,6 +2781,7 @@ namespace DiyFfb
 
             canBusStats.Add(stats, nowUtc);
             canBusStatsStaleShown = false;
+            OnCanBusStatsForDebugStream(stats);
             TextBlock_CanBusStats.Text = CanBusStatsView.FormatCompact(stats);
             TextBlock_CanBusStats.ClearValue(TextBlock.ForegroundProperty);
             string problems = CanBusStatsView.FormatProblems(stats);

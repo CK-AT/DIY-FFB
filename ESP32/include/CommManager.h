@@ -4,6 +4,7 @@
 
 #include "CANManager.h"
 #include "CommManager.fwd.h"
+#include "DebugStream.h"
 #include "ConfigManager.fwd.h"
 #include "GripReader.h"
 #include "ICommChannel.h"
@@ -34,6 +35,13 @@ class CommManager {
         GatewayID get_gateway_id(void);
         void process(void);
         bool send_force_and_position(float &f_contact_point, float &x_contact_point);
+        // Debug stream, axis side (Plan 32 phase 1). Both run in the pedal loop:
+        // debug_raw_enabled() is one volatile read; send_debug_raw() queues the
+        // 0x780+axis frame without blocking (skipped if the TX queue is busy).
+        bool debug_raw_enabled(void) const {
+            return _debug_raw;
+        }
+        void send_debug_raw(float raw_kg, float kalman_kg, uint32_t loop_us);
         bool send_message_to_gateway(const Message &message, CommChannel comm_channel);
         bool send_message_to_host(const Message &message);
         void send_active_function_message(CommChannel comm_channel);
@@ -130,6 +138,16 @@ class CommManager {
         void setup_joystick(void);
         void update_joystick_state();
         void refresh_force_pos_rate(const AxisID *linked_axes);
+        // Debug stream (Plan 32). Axis: lease + flags; gateway: relay + admission.
+        void handle_debug_stream_request(const DebugStreamRequest &request);
+        void stop_debug_stream_axis(const char *why);
+        void update_debug_stream_axis(void);
+        bool gateway_debug_request(const AxisAction &action);
+        void gateway_debug_stop_all(const char *why);
+        void update_debug_stream_gateway(void);
+        static void debug_sink(void *ctx, uint8_t kind, uint8_t axis_idx, const uint8_t *data, uint8_t dlc, uint32_t now_us);
+        static void debug_relay_task(void *pv_parameters);
+        void debug_relay_task_func(void);
         void switch_joystick_state(CommManager::JoystickState new_state) {
             _joystick_state = new_state;
             _ti_joystick_state = micros();
@@ -194,6 +212,33 @@ class CommManager {
         bool _physics_task_started = false;
         bool _force_pos_full_rate = false;
         uint8_t _force_pos_tick = 0;
+        // Debug stream, axis side. The lease is changed from CommManagerTask /
+        // SerialManagerTask (requests, expiry) and the physics task (gateway
+        // offline), under _debug_mux; the pedal loop only reads the two volatiles.
+        portMUX_TYPE _debug_mux = portMUX_INITIALIZER_UNLOCKED;
+        DebugStream::DebugLease _debug_lease;
+        volatile bool _debug_full_rate = false;
+        volatile bool _debug_raw = false;
+        bool _fp_queued = false;           // pedal loop: F&P queued in this iteration
+        uint8_t _debug_seq = 0;            // pedal loop only
+        volatile uint32_t _debug_sent = 0;     // written by the pedal loop only
+        volatile uint32_t _debug_skipped = 0;  // written by the pedal loop only
+        uint32_t _debug_sent_prev = 0;
+        uint32_t _debug_skipped_prev = 0;
+        uint32_t _debug_sent_start = 0;
+        uint32_t _debug_skipped_start = 0;
+        uint32_t _ti_debug_window_ms = 0;
+        // Debug stream, gateway side. One spinlock guards the relay; it is fed by
+        // the CAN read path (CommManagerTask), controlled by host requests
+        // (SerialManagerTask) and drained by DebugRelayTask.
+        portMUX_TYPE _debug_relay_mux = portMUX_INITIALIZER_UNLOCKED;
+        DebugStream::DebugRelay _debug_relay;
+        DebugStream::Batch _debug_batch = {};  // relay task only
+        TaskHandle_t _debug_relay_task = nullptr;
+        Message _debug_msg = Message_init_zero;  // relay task only (not on its stack)
+        volatile uint8_t _debug_refused_mask = 0;
+        uint32_t _last_load_worst_permille = 0;  // last CanBusStats interval
+        uint32_t _last_hs_fps[MessageTools::MAX_AXES_COUNT] = {};
         float controller_axis_values[_ControllerAxis_MAX] = {};
         uint8_t controller_button_values[JOYSTICK_BUTTON_COUNT] = {};
         GripReader *_grip_reader = nullptr;

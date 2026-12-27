@@ -556,6 +556,16 @@ message FunctionConfig {
   StaticBalanceTuning static_balance_tuning = 10;
 }
 
+// Plan 32 phase 1: debug stream control for one axis (0.4.22+). Sent by the
+// host as AxisAction.debug_stream; the gateway runs admission control (one
+// stream at a time) and forwards it. The request doubles as the keep-alive:
+// the host renews it every 2 s, the axis stops by itself when lease_ms passes.
+message DebugStreamRequest {
+  bool full_rate = 1;      // FORCE_AND_POSITION every loop, linked or not
+  bool raw_load_cell = 2;  // extra 0x780+axis frame every loop (Plan 32 §3)
+  uint32 lease_ms = 3;     // 0 = default 5000; clamped 1000..10000. Both flags false = stop.
+}
+
 message AxisAction {
   // axis ID of the affected axis
   AxisID axis_id = 1;
@@ -570,6 +580,8 @@ message AxisAction {
     bool start_homing = 9;
     // log one "Loop" timing line now (window since the last report), 0.4.19+
     bool report_loop_timing = 10;
+    // start / renew / stop a debug stream (Plan 32 phase 1), 0.4.22+
+    DebugStreamRequest debug_stream = 11;
   }
 }
 
@@ -748,6 +760,7 @@ enum DeviceCapability {
   DEVICE_CAPABILITY_SERVES_OTA_AP = 1;  // gateway serves its own image over a SoftAP (Plan 31 phase 1, 0.4.7+)
   DEVICE_CAPABILITY_OTA_SELF_TEST = 2;  // OTA images confirmed by a self-test, real rollback (Plan 31 phase 0)
   DEVICE_CAPABILITY_OTA_AP_PARALLEL = 4;  // gateway honours StartOtaUpdate.parallel_axes (Plan 31 phase 4, 0.4.9+)
+  DEVICE_CAPABILITY_DEBUG_STREAM = 8;  // AxisAction.debug_stream + DebugSampleBatch relay (Plan 32, 0.4.22+)
 }
 
 // Plan 31 phase 2: progress of the gateway's OTA access-point session
@@ -840,6 +853,28 @@ message CanBusStats {
   uint32 rec = 28;                  // RX error counter now
 }
 
+// Plan 32 phase 2: per-loop samples of one streaming axis, relayed by the
+// gateway in batches of up to 20 consecutive loops. samples holds n records of
+// `format` 1, 16 bytes each, little-endian:
+//   0 raw     int24  unfiltered load cell, kg * 10000 (0.1 g/LSB), +-0x7FFFFF = saturated
+//   3 kalman  int24  filtered load cell, same scale
+//   6 loop_us uint8  previous loop iteration's runtime, 4 us units (255 = >= 1020 us)
+//   7 flags   uint8  bit0 raw valid, bit1 F&P fresh (arrived since the previous
+//                    record), bit2 seq synthetic (full rate without raw), bit3 raw saturated
+//   8 f_contact_point float N  (latest FORCE_AND_POSITION of the axis)
+//  12 x_contact_point float mm
+// Record i has seq first_seq + i: a batch never spans a gap.
+message DebugSampleBatch {
+  AxisID axis_id = 1;
+  uint32 first_seq = 2;         // unwrapped by the gateway
+  uint32 sample_period_us = 3;  // nominal loop period (960 at 1041 SPS)
+  uint32 gateway_time_us = 4;   // gateway micros() when the first record arrived
+  uint32 lost_samples = 5;      // cumulative seq gaps seen by the gateway (this stream)
+  uint32 dropped_batches = 6;   // cumulative, gateway ring overwritten (USB back-pressure)
+  uint32 format = 7;            // 1 = 16-byte record above
+  bytes samples = 8;            // n x 16 B
+}
+
 message Message {
   oneof payload {
     AxisLogMessage axis_log_message = 1;
@@ -857,7 +892,7 @@ message Message {
     StaticBalanceResult static_balance_result = 13;
     DdsFundamentals dds_fundamentals = 14;
     OtaSessionStatus ota_session_status = 15;
-    // 16 is reserved for DebugSampleBatch (Plan 32 phase 2)
+    DebugSampleBatch debug_sample_batch = 16;
     CanBusStats can_bus_stats = 17;
   }
 }

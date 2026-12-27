@@ -104,6 +104,11 @@ OtaSessionStatus.*_axes                     int_size:IS_8
 
 CanBusStats.hs_frames_per_axis              max_count:8
 
+DebugStreamRequest.lease_ms                 int_size:IS_16
+
+DebugSampleBatch.samples                    max_size:320
+DebugSampleBatch.format                     int_size:IS_8
+
 ConfigItem                                  skip_message:true
 
 ConfigItemsList                             skip_message:true

@@ -794,11 +794,11 @@
                         </Canvas>
                         <StackPanel Grid.RowSpan="3" HorizontalAlignment="Left" VerticalAlignment="Top" Orientation="Horizontal" Grid.ColumnSpan="4">
                             <Canvas  Width="6" Background="#00333333" RenderTransformOrigin="0.5,0.5" HorizontalAlignment="Left" Grid.Row="0" Grid.ColumnSpan="3" Margin="43,0,0,0" VerticalAlignment="Top" >
-                                <Line  X1="3" Y1="2" X2="3" Y2="498" Stroke="{DynamicResource AccentColorBrush}" StrokeThickness="1" StrokeEndLineCap="Round" StrokeStartLineCap="Round" />
+                                <Line  X1="3" Y1="2" X2="3" Y2="600" Stroke="{DynamicResource AccentColorBrush}" StrokeThickness="1" StrokeEndLineCap="Round" StrokeStartLineCap="Round" />
                             </Canvas>
                             <StackPanel HorizontalAlignment="Center" Height="900" Grid.Row="3" VerticalAlignment="Top" Width="168" Grid.RowSpan="3" Margin="2,0,0,0">
-                                <Border Background="#7F4E4E4E" Height="498" CornerRadius="5,5,5,5" BorderThickness="0,0,0,0" Width="168" HorizontalAlignment="Center" >
-                                    <StackPanel HorizontalAlignment="Left" Height="498" VerticalAlignment="Top" Width="160" Margin="0,5,0,0">
+                                <Border Background="#7F4E4E4E" Height="600" CornerRadius="5,5,5,5" BorderThickness="0,0,0,0" Width="168" HorizontalAlignment="Center" >
+                                    <StackPanel HorizontalAlignment="Left" Height="600" VerticalAlignment="Top" Width="160" Margin="0,5,0,0">
                                         <StackPanel Height="15" Width="160" Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Center">
                                             <Label Content="Gateway" FontFamily="Arial Black" FontSize="12" Height="15" Width="80" Padding="0,0,0,0" VerticalAlignment="Center" HorizontalAlignment="Left" VerticalContentAlignment="Center" />
                                         </StackPanel>
@@ -825,6 +825,22 @@
                                         </StackPanel>
                                         <TextBlock x:Name="TextBlock_CanBusStats" Text="no data (gateway firmware &gt;= 0.4.16)" FontFamily="Arial" FontSize="10" Width="160" TextWrapping="Wrap" Margin="0,2,0,0" ToolTip="Frames per second the gateway saw on the bus, by ID class, and the bus load with worst-case bit stuffing. Plan 32 keeps the worst case under 70 %."/>
                                         <TextBlock x:Name="TextBlock_CanBusProblems" Text="" FontFamily="Arial" FontSize="10" Width="160" TextWrapping="Wrap" Margin="0,2,0,0" Foreground="Gray" ToolTip="Lost frames (RX queue full, FIFO overrun, TX queue full, USB writer) and bus errors in the last second."/>
+                                        <!-- Debug stream: per-loop load cell samples of one axis to CSV (firmware >= 0.4.22, Plan 32) -->
+                                        <StackPanel Height="20" Width="160" Orientation="Horizontal" HorizontalAlignment="Left" Margin="0,12,0,0">
+                                            <Label Content="Debug Stream" FontFamily="Arial Black" FontSize="10" Height="20" Width="100" Padding="0,0,0,0" VerticalContentAlignment="Center" HorizontalAlignment="Left"/>
+                                            <styles:SHButtonPrimary x:Name="btn_debug_stream_folder" Click="btn_debug_stream_folder_Click" Width="55" Content="Folder" Height="18" Margin="5,0,0,0" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" FontSize="10" MinHeight="18" ToolTip="Open the folder with the recorded CSV files." />
+                                        </StackPanel>
+                                        <StackPanel HorizontalAlignment="Left" Height="22" VerticalAlignment="Top" Width="160" Orientation="Horizontal" Margin="0,2,0,0">
+                                            <ComboBox x:Name="ComboBox_DebugStreamAxis" Width="100" Height="20" FontSize="10" HorizontalAlignment="Left" MinHeight="20" ToolTip="Axis to stream. One stream at a time."/>
+                                            <styles:SHButtonPrimary x:Name="btn_debug_stream_start" Click="btn_debug_stream_start_Click" Width="55" Content="Start" Height="20" Margin="5,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" FontSize="10" MinHeight="20" ToolTip="Start streaming the selected axis and record it to a CSV file; press again to stop." />
+                                        </StackPanel>
+                                        <StackPanel Height="20" Width="160" Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="0,4,0,0">
+                                            <styles:SHToggleButton x:Name="Toggle_DebugStreamFullRate" Content="" IsChecked="True" FontSize="10" Width="35" Height="15" HorizontalAlignment="Left" FontFamily="Arial" Margin="-10,0,0,0" ToolTip="Full rate: the axis sends force and position every loop (~1041/s), linked or not." />
+                                            <Label Content="Full rate" Height="20" Width="42" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" FontSize="10" Margin="2,0,0,0"/>
+                                            <styles:SHToggleButton x:Name="Toggle_DebugStreamRaw" Content="" IsChecked="True" FontSize="10" Width="35" Height="15" HorizontalAlignment="Left" FontFamily="Arial" Margin="-6,0,0,0" ToolTip="Raw load cell: one extra CAN frame per loop with the unfiltered and the filtered load cell value and the loop runtime." />
+                                            <Label Content="Raw load cell" Height="20" Width="60" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" FontSize="10" Margin="2,0,0,0"/>
+                                        </StackPanel>
+                                        <TextBlock x:Name="TextBlock_DebugStream" Text="idle" FontFamily="Arial" FontSize="10" Width="160" TextWrapping="Wrap" Margin="0,2,0,0" Foreground="Gray" ToolTip="Samples per second received, samples lost on CAN, batches dropped at the gateway (USB back-pressure), and the CSV file."/>
                                     </StackPanel>
                                 </Border>
                             </StackPanel>

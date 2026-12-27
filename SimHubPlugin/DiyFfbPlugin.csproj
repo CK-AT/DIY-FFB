@@ -287,6 +287,9 @@
     <Compile Include="DiyFfbPluginUI.GatewayOta.cs">
       <DependentUpon>DiyFfbPluginUI.xaml</DependentUpon>
     </Compile>
+    <Compile Include="DiyFfbPluginUI.DebugStream.cs">
+      <DependentUpon>DiyFfbPluginUI.xaml</DependentUpon>
+    </Compile>
     <Compile Include="OtaSelectionDialog.xaml.cs">
       <DependentUpon>OtaSelectionDialog.xaml</DependentUpon>
     </Compile>
@@ -336,6 +339,7 @@
     <Compile Include="TieredConfig\TieredConfigOrchestrator.cs" />
     <Compile Include="TieredConfig\TieredConfigTypes.cs" />
     <Compile Include="CanBusStatsView.cs" />
+    <Compile Include="DebugStreamRecorder.cs" />
     <Compile Include="DiyFfbProtocol.cs" />
     <Compile Include="DiyInputController.cs" />
     <Compile Include="FrameSerial.cs" />

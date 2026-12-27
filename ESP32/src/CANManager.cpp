@@ -4,6 +4,7 @@
 #include <math.h>
 
 #include "BusStats.h"
+#include "DebugStream.h"
 
 static_assert(BusStats::kMaxAxes == MessageTools::MAX_AXES_COUNT, "CanBusStats per-axis arrays must cover every axis index");
 
@@ -361,6 +362,10 @@ bool CANManager::try_process_high_prio_axis_frame(CanFrame &rx_frame, uint32_t n
                 if (axis_idx < MessageTools::MAX_AXES_COUNT) {
                     memcpy(&(axis_states[axis_idx].force_and_position), rx_frame.data, sizeof(ForceAndPosition));
                 }
+                // Plan 32: the streaming axis's F&P also feeds the debug relay.
+                if (axis_idx == _debug_axis && _debug_sink) {
+                    _debug_sink(_debug_sink_ctx, 0, axis_idx, rx_frame.data, rx_frame.data_length_code, now);
+                }
                 break;
             default:
                 break;
@@ -473,6 +478,20 @@ void CANManager::process(void) {
             if (_is_gateway) {
                 drained++;
                 g_bus_stats.on_rx(rx_frame.identifier, rx_frame.data_length_code);
+                // Plan 32 debug frames (0x780-0x7BF): only the streaming axis's
+                // RAW_LOAD_CELL goes anywhere, the rest is dropped here.
+                if (DebugStream::is_debug_id(rx_frame.identifier)) {
+                    uint8_t axis_idx = rx_frame.identifier & 0x00F;
+                    uint8_t type = (rx_frame.identifier >> 4) & 0x003;
+                    if (type == DebugStream::kTypeRawLoadCell && axis_idx == _debug_axis && _debug_sink) {
+                        _debug_sink(_debug_sink_ctx, 1, axis_idx, rx_frame.data, rx_frame.data_length_code, now);
+                    }
+                    continue;
+                }
+            } else if (DebugStream::is_debug_id(rx_frame.identifier)) {
+                // Axes receive every streamed frame too (accept-all filter) and
+                // dequeue them in the physics loop: reject after one compare.
+                continue;
             }
             if (try_process_high_prio_axis_frame(rx_frame, now)) continue;
             if (!_is_gateway) {
@@ -699,6 +718,21 @@ bool CANManager::send_force_and_position(float &f_contact_point, float &x_contac
         return false;
     }
     return true;
+}
+
+CANManager::DebugTxResult CANManager::send_debug_raw(const uint8_t *data, uint8_t len, uint32_t allowed_pending) {
+    if (own_axis_index < 0) return DebugTxResult::Refused;
+    // msgs_to_tx counts the driver's TX queue plus the frame in the hardware
+    // buffer (IDF twai.c tx_msg_count). Spinlock + struct copy, no blocking.
+    twai_status_info_t st = {};
+    if (twai_get_status_info(&st) == ESP_OK && st.msgs_to_tx > allowed_pending) {
+        return DebugTxResult::Skipped;
+    }
+    CanFrame tx_frame = {};
+    tx_frame.identifier = DebugStream::raw_frame_id((uint8_t)own_axis_index);
+    tx_frame.data_length_code = len > 8 ? 8 : len;
+    memcpy(tx_frame.data, data, tx_frame.data_length_code);
+    return write_frame(tx_frame) ? DebugTxResult::Sent : DebugTxResult::Refused;
 }
 
 bool CANManager::try_process_dds_sync_frame(CanFrame &rx_frame, uint32_t now) {

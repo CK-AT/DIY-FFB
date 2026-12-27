@@ -164,6 +164,9 @@ void CommManager::periodic_task_func(void) {
         }
         if (is_gateway()) {
             update_can_bus_stats(now);
+            update_debug_stream_gateway();
+        } else if (_is_axis) {
+            update_debug_stream_axis();
         }
         // Gateway: re-send DeviceInfo whenever a host (re)opens the USB port, not
         // just once after boot. A USB-only reconnect (hub/cable/EMI) then reports
@@ -177,6 +180,11 @@ void CommManager::periodic_task_func(void) {
                 _host_edge_us = now;
                 _info_repeat_idx = 0;
                 _host_frame_seen = false;
+            }
+            if (!host && _host_connected) {
+                // Plan 32 §2.2: nobody reads the stream any more, free the bus now
+                // rather than after the lease.
+                gateway_debug_stop_all("USB host gone");
             }
             _host_connected = host;
         }
@@ -559,9 +567,17 @@ void CommManager::update_can_bus_stats(uint32_t now) {
     uint32_t usb_lost = serial_manager.usb_lost_frames();
     uint32_t usb_lost_delta = BusStats::counter_delta(_usb_lost_prev, usb_lost);
     _usb_lost_prev = usb_lost;
-    if (!DiyUsb::host_connected() || r.frames.interval_us == 0) return;
-
     const BusStats::Snapshot &f = r.frames;
+    uint8_t refused = _debug_refused_mask;
+    _debug_refused_mask = 0;
+    if (f.interval_us == 0) return;
+    // Admission control (Plan 32 §4.3) works on the last measured second.
+    _last_load_worst_permille = BusStats::load_permille(f.bits_worst, f.interval_us, r.bitrate_bps);
+    for (uint8_t a = 0; a < MessageTools::MAX_AXES_COUNT; a++) {
+        _last_hs_fps[a] = (uint32_t)(((uint64_t)f.hs_per_axis[a] * 1000000ull + f.interval_us / 2) / f.interval_us);
+    }
+    if (!DiyUsb::host_connected()) return;
+
     _state_message.which_payload = Message_can_bus_stats_tag;
     CanBusStats &m = _state_message.payload.can_bus_stats;
     m = CanBusStats_init_zero;
@@ -577,7 +593,7 @@ void CommManager::update_can_bus_stats(uint32_t now) {
     m.ping_frames = f.total_frames(BusStats::CLASS_PING);
     m.own_tx_frames = f.own_tx_total();
     m.isotp_tx_frames = f.tx[BusStats::CLASS_ISOTP];
-    m.load_worst_permille = BusStats::load_permille(f.bits_worst, f.interval_us, r.bitrate_bps);
+    m.load_worst_permille = _last_load_worst_permille;
     m.load_nominal_permille = BusStats::load_permille(f.bits_nominal, f.interval_us, r.bitrate_bps);
     m.rx_missed = r.rx_missed;
     m.rx_overrun = r.rx_overrun;
@@ -590,6 +606,11 @@ void CommManager::update_can_bus_stats(uint32_t now) {
     m.usb_dropped_frames = usb_lost_delta;
     m.rx_drain_max = f.rx_drain_max;
     m.rx_poll_gap_max_us = f.rx_poll_gap_max_us;
+    portENTER_CRITICAL(&_debug_relay_mux);
+    uint8_t debug_axis = _debug_relay.axis_idx();
+    portEXIT_CRITICAL(&_debug_relay_mux);
+    m.debug_axes = (debug_axis < MessageTools::MAX_AXES_COUNT) ? (1u << debug_axis) : 0;
+    m.debug_refused_axes = refused;
     m.hs_frames_per_axis_count = BusStats::kMaxAxes;
     for (uint8_t a = 0; a < BusStats::kMaxAxes; a++) {
         m.hs_frames_per_axis[a] = f.hs_per_axis[a];
@@ -649,8 +670,10 @@ void CommManager::build_device_info_message(Message &msg) {
     // run the same image but never serve. OTA_AP_PARALLEL (phase 4): it honours
     // StartOtaUpdate.parallel_axes; the plugin sends one axis at a time to a
     // gateway without it.
+    // DEBUG_STREAM (Plan 32, 0.4.22+): axes stream, the gateway relays; the
+    // plugin offers the stream only when both report it.
     msg.payload.device_info.capabilities =
-        DeviceCapability_DEVICE_CAPABILITY_OTA_SELF_TEST |
+        DeviceCapability_DEVICE_CAPABILITY_OTA_SELF_TEST | DeviceCapability_DEVICE_CAPABILITY_DEBUG_STREAM |
         (is_gateway() ? (DeviceCapability_DEVICE_CAPABILITY_SERVES_OTA_AP | DeviceCapability_DEVICE_CAPABILITY_OTA_AP_PARALLEL) : 0);
     msg.payload.device_info.rolled_back = OtaRollback::rolled_back();
     msg.payload.device_info.heap_free = heap_caps_get_free_size(MALLOC_CAP_8BIT);
@@ -840,6 +863,9 @@ void CommManager::on_gateway_message(const Message &msg, const uint8_t *protobuf
                     case AxisAction_return_active_function_tag:
                         send_active_function_message(comm_channel);
                         break;
+                    case AxisAction_debug_stream_tag:
+                        handle_debug_stream_request(msg.payload.axis_action.action.debug_stream);
+                        break;
                     default:
                         if (_on_axis_action) {
                             _on_axis_action(msg.payload.axis_action, comm_channel);
@@ -848,6 +874,12 @@ void CommManager::on_gateway_message(const Message &msg, const uint8_t *protobuf
                 }
             }
             if (is_gateway() && (comm_channel == CommChannel::USB_SERIAL)) {
+                // Plan 32: a debug stream request passes admission control first;
+                // a refused one is not forwarded.
+                if ((msg.payload.axis_action.which_action == AxisAction_debug_stream_tag) &&
+                    !gateway_debug_request(msg.payload.axis_action)) {
+                    break;
+                }
                 if (!send_message_to_axis(target_axis, msg, protobuf_msg, len_protobuf_msg)) {
                     LogOutput::printf("Can't forward AxisAction: axis %d is offline", target_axis);
                 }
@@ -1013,6 +1045,12 @@ bool CommManager::setup_can(CANConfig &config) {
     if (_is_gateway) {
         active_downlink_channel = &can_manager;
         can_manager.set_gateway_mode(true);
+        // Plan 32 §4.2: the relay task does the (blocking) USB writes of the debug
+        // batches, so the CAN read path only ever copies 16 bytes. Core 0 next to
+        // CommManagerTask, same priority. 6 KB: send_message_to_host() keeps a
+        // ~1 KB encode buffer on the stack.
+        can_manager.set_debug_sink(&CommManager::debug_sink, this);
+        xTaskCreatePinnedToCore(&CommManager::debug_relay_task, "DebugRelayTask", 6144, this, 1, &_debug_relay_task, 0);
     }
     return true;
 }
@@ -1051,6 +1089,7 @@ void CommManager::on_gateway_state_change(ICommChannel *comm_channel, bool is_on
     } else if (active_uplink_channel == comm_channel) {
         LogOutput::printf("CommManager: Uplink lost");
         active_uplink_channel = nullptr;
+        stop_debug_stream_axis("gateway offline");
     }
 }
 
@@ -1061,14 +1100,271 @@ void CommManager::process(void) {
 bool CommManager::send_force_and_position(float &f_contact_point, float &x_contact_point) {
     _f_contact_point_own = f_contact_point;
     _x_contact_point_own = x_contact_point;
-    if (_force_pos_full_rate) {
+    _fp_queued = false;
+    // Debug full rate is a separate flag (Plan 32 §2.2): refresh_force_pos_rate()
+    // on a FunctionConfig can't end a stream, and a stream can't change the
+    // linked-axis behaviour.
+    if (_force_pos_full_rate || _debug_full_rate) {
         _force_pos_tick = 0;
-        return can_manager.send_force_and_position(f_contact_point, x_contact_point);
+        _fp_queued = can_manager.send_force_and_position(f_contact_point, x_contact_point);
+        return _fp_queued;
     }
     _force_pos_tick++;
     if (_force_pos_tick < k_force_pos_decimation) return true;
     _force_pos_tick = 0;
-    return can_manager.send_force_and_position(f_contact_point, x_contact_point);
+    _fp_queued = can_manager.send_force_and_position(f_contact_point, x_contact_point);
+    return _fp_queued;
+}
+
+/*****************************************************************************************************************/
+/* Debug stream (Plan 32 phases 1-2) */
+/*****************************************************************************************************************/
+
+// Pedal loop (core 1). seq counts loops while raw is on, sent or not, so a
+// skipped frame shows downstream as a gap.
+void CommManager::send_debug_raw(float raw_kg, float kalman_kg, uint32_t loop_us) {
+    uint8_t frame[DebugStream::kRawFrameLen];
+    DebugStream::pack_raw_frame(frame, _debug_seq++, raw_kg, kalman_kg, loop_us);
+    // Allowed in the TX queue: the F&P frame this iteration queued, nothing else.
+    CANManager::DebugTxResult result = can_manager.send_debug_raw(frame, sizeof(frame), _fp_queued ? 1 : 0);
+    if (result == CANManager::DebugTxResult::Sent) {
+        _debug_sent = _debug_sent + 1;
+    } else {
+        _debug_skipped = _debug_skipped + 1;
+    }
+}
+
+// Axis: AxisAction.debug_stream from the gateway (CommManagerTask, ISO-TP) or
+// from a host on the axis's own USB (SerialManagerTask). Renewals (every 2 s)
+// are silent; start, stop and flag changes log one line.
+void CommManager::handle_debug_stream_request(const DebugStreamRequest &request) {
+    bool want = request.full_rate || request.raw_load_cell;
+    if (want && _ota_state != OTA_IDLE) {
+        LogOutput::printf("Debug stream: refused, OTA running");
+        return;
+    }
+    uint32_t now_ms = millis();
+    portENTER_CRITICAL(&_debug_mux);
+    bool was_active = _debug_lease.active();
+    bool was_full = _debug_lease.full_rate();
+    bool was_raw = _debug_lease.raw();
+    bool active = _debug_lease.request(request.full_rate, request.raw_load_cell, request.lease_ms, now_ms);
+    _debug_full_rate = _debug_lease.full_rate();
+    _debug_raw = _debug_lease.raw();
+    portEXIT_CRITICAL(&_debug_mux);
+    if (active && (!was_active || (was_raw != _debug_lease.raw()) || (was_full != _debug_lease.full_rate()))) {
+        if (!was_active) {
+            _debug_sent_start = _debug_sent;
+            _debug_skipped_start = _debug_skipped;
+            _debug_sent_prev = _debug_sent_start;
+            _debug_skipped_prev = _debug_skipped_start;
+            _ti_debug_window_ms = now_ms;
+        }
+        LogOutput::printf("Debug stream: %s (full rate %d, raw %d, lease %u ms)", was_active ? "changed" : "started",
+                          request.full_rate ? 1 : 0, request.raw_load_cell ? 1 : 0,
+                          (unsigned)DebugStream::DebugLease::clamp_ms(request.lease_ms));
+    } else if (!active && was_active) {
+        LogOutput::printf("Debug stream: stopped by request (raw sent %u, skipped %u)", (unsigned)(_debug_sent - _debug_sent_start),
+                          (unsigned)(_debug_skipped - _debug_skipped_start));
+    }
+}
+
+void CommManager::stop_debug_stream_axis(const char *why) {
+    portENTER_CRITICAL(&_debug_mux);
+    bool was_active = _debug_lease.active();
+    _debug_lease.stop();
+    _debug_full_rate = false;
+    _debug_raw = false;
+    portEXIT_CRITICAL(&_debug_mux);
+    if (was_active) {
+        LogOutput::printf("Debug stream: stopped, %s (raw sent %u, skipped %u)", why, (unsigned)(_debug_sent - _debug_sent_start),
+                          (unsigned)(_debug_skipped - _debug_skipped_start));
+    }
+}
+
+// Axis, CommManagerTask (~1 ms): lease expiry, OTA stop, the 5 % skip guard.
+void CommManager::update_debug_stream_axis(void) {
+    if (!_debug_lease.active()) return;
+    uint32_t now_ms = millis();
+    if (_ota_state != OTA_IDLE) {
+        stop_debug_stream_axis("OTA started");
+        return;
+    }
+    portENTER_CRITICAL(&_debug_mux);
+    bool expired = _debug_lease.check_expired(now_ms);
+    if (expired) {
+        _debug_full_rate = false;
+        _debug_raw = false;
+    }
+    portEXIT_CRITICAL(&_debug_mux);
+    if (expired) {
+        LogOutput::printf("Debug stream: lease expired, stopped (raw sent %u, skipped %u)", (unsigned)(_debug_sent - _debug_sent_start),
+                          (unsigned)(_debug_skipped - _debug_skipped_start));
+        return;
+    }
+    if ((now_ms - _ti_debug_window_ms) < 1000) return;
+    _ti_debug_window_ms = now_ms;
+    uint32_t sent = _debug_sent;
+    uint32_t skipped = _debug_skipped;
+    uint32_t d_sent = sent - _debug_sent_prev;
+    uint32_t d_skipped = skipped - _debug_skipped_prev;
+    _debug_sent_prev = sent;
+    _debug_skipped_prev = skipped;
+    if (_debug_raw && DebugStream::skip_rate_too_high(d_sent, d_skipped)) {
+        portENTER_CRITICAL(&_debug_mux);
+        _debug_lease.drop_raw();
+        _debug_full_rate = _debug_lease.full_rate();
+        _debug_raw = _debug_lease.raw();
+        portEXIT_CRITICAL(&_debug_mux);
+        LogOutput::printf("Debug stream: raw dropped, %u of %u frames skipped in 1 s (TX queue busy)", (unsigned)d_skipped,
+                          (unsigned)(d_sent + d_skipped));
+    }
+}
+
+// Gateway, SerialManagerTask: host request for an axis. True = forward it.
+// Stop requests are always forwarded (also for an axis the relay doesn't know,
+// e.g. after a gateway reboot).
+bool CommManager::gateway_debug_request(const AxisAction &action) {
+    AxisID axis = action.axis_id;
+    if (!MessageTools::check_axis_id(axis)) return false;
+    const DebugStreamRequest &req = action.action.debug_stream;
+    uint8_t idx = MessageTools::axis_index_from_id(axis);
+    uint32_t now_ms = millis();
+    uint32_t now_us = micros();
+    if (!req.full_rate && !req.raw_load_cell) {
+        portENTER_CRITICAL(&_debug_relay_mux);
+        bool was = (_debug_relay.axis_idx() == idx);
+        if (was) _debug_relay.stop();
+        uint32_t lost = _debug_relay.lost_samples();
+        uint32_t dropped = _debug_relay.dropped_batches();
+        portEXIT_CRITICAL(&_debug_relay_mux);
+        if (was) {
+            can_manager.set_debug_axis(DebugStream::DebugRelay::kNoAxis);
+            if (_debug_relay_task) xTaskNotifyGive(_debug_relay_task);
+            LogOutput::printf("Debug stream: axis %d stopped (lost %u samples, dropped %u batches)", int(axis), (unsigned)lost,
+                              (unsigned)dropped);
+        }
+        return true;
+    }
+    const char *refusal = nullptr;
+    if (_ota_state != OTA_IDLE || _ota_ap.active()) refusal = DebugStream::k_refused_ota;
+    portENTER_CRITICAL(&_debug_relay_mux);
+    uint8_t active_idx = _debug_relay.axis_idx();
+    portEXIT_CRITICAL(&_debug_relay_mux);
+    uint32_t load = _last_load_worst_permille;
+    uint32_t inc = DebugStream::request_increment_permille(req.full_rate, req.raw_load_cell, _last_hs_fps[idx]);
+    if (!refusal) {
+        refusal = DebugStream::admission_refusal(active_idx, idx, req.full_rate, req.raw_load_cell, load, _last_hs_fps[idx]);
+    }
+    if (refusal) {
+        _debug_refused_mask = _debug_refused_mask | (uint8_t)(1u << idx);
+        if (refusal == DebugStream::k_refused_busy) {
+            LogOutput::printf("Debug stream: axis %d refused: axis %d is streaming (one stream at a time)", int(axis),
+                              int(MessageTools::axis_id_from_index(active_idx)));
+        } else if (refusal == DebugStream::k_refused_load) {
+            LogOutput::printf("Debug stream: axis %d refused: CAN load %u.%u %% + %u.%u %% > 70 %%", int(axis), (unsigned)(load / 10),
+                              (unsigned)(load % 10), (unsigned)(inc / 10), (unsigned)(inc % 10));
+        } else {
+            LogOutput::printf("Debug stream: axis %d refused: %s", int(axis), refusal);
+        }
+        return false;
+    }
+    portENTER_CRITICAL(&_debug_relay_mux);
+    bool is_new = (_debug_relay.axis_idx() != idx);
+    _debug_relay.start(idx, req.full_rate, req.raw_load_cell, req.lease_ms, now_ms, now_us);
+    portEXIT_CRITICAL(&_debug_relay_mux);
+    can_manager.set_debug_axis(idx);
+    if (is_new) {
+        LogOutput::printf("Debug stream: axis %d granted (full rate %d, raw %d), CAN load %u.%u %% + ~%u.%u %%", int(axis),
+                          req.full_rate ? 1 : 0, req.raw_load_cell ? 1 : 0, (unsigned)(load / 10), (unsigned)(load % 10),
+                          (unsigned)(inc / 10), (unsigned)(inc % 10));
+    }
+    return true;
+}
+
+// Gateway, CommManagerTask: stop the stream on the axis and free the relay.
+void CommManager::gateway_debug_stop_all(const char *why) {
+    portENTER_CRITICAL(&_debug_relay_mux);
+    uint8_t idx = _debug_relay.axis_idx();
+    _debug_relay.stop();
+    portEXIT_CRITICAL(&_debug_relay_mux);
+    if (idx >= MessageTools::MAX_AXES_COUNT) return;
+    can_manager.set_debug_axis(DebugStream::DebugRelay::kNoAxis);
+    if (_debug_relay_task) xTaskNotifyGive(_debug_relay_task);
+    AxisID axis = MessageTools::axis_id_from_index(idx);
+    Message msg = Message_init_zero;
+    msg.which_payload = Message_axis_action_tag;
+    msg.payload.axis_action.axis_id = axis;
+    msg.payload.axis_action.which_action = AxisAction_debug_stream_tag;
+    msg.payload.axis_action.action.debug_stream = DebugStreamRequest_init_zero;  // both flags false = stop
+    send_message_to_axis(axis, msg);
+    LogOutput::printf("Debug stream: axis %d stopped, %s", int(axis), why);
+}
+
+// Gateway, CommManagerTask: OTA (household STA or AP session) ends any stream.
+void CommManager::update_debug_stream_gateway(void) {
+    if (_ota_state == OTA_IDLE && !_ota_ap.active()) return;
+    portENTER_CRITICAL(&_debug_relay_mux);
+    bool active = _debug_relay.active();
+    portEXIT_CRITICAL(&_debug_relay_mux);
+    if (active) gateway_debug_stop_all("OTA started");
+}
+
+// Gateway, CommManagerTask (CAN read path): O(1), a 16-byte copy under the lock.
+void CommManager::debug_sink(void *ctx, uint8_t kind, uint8_t axis_idx, const uint8_t *data, uint8_t dlc, uint32_t now_us) {
+    CommManager *self = static_cast<CommManager *>(ctx);
+    portENTER_CRITICAL(&self->_debug_relay_mux);
+    bool published = (kind == 0) ? self->_debug_relay.on_fp(axis_idx, data, dlc, now_us)
+                                 : self->_debug_relay.on_raw(axis_idx, data, dlc, now_us);
+    portEXIT_CRITICAL(&self->_debug_relay_mux);
+    if (published && self->_debug_relay_task) xTaskNotifyGive(self->_debug_relay_task);
+}
+
+void CommManager::debug_relay_task(void *pv_parameters) {
+    static_cast<CommManager *>(pv_parameters)->debug_relay_task_func();
+}
+
+// Gateway: sends one batch per FrameStream mutex acquisition, then yields, so
+// the 10 ms state messages and config replies get the writer in between.
+void CommManager::debug_relay_task_func(void) {
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
+        uint32_t now_ms = millis();
+        uint32_t now_us = micros();
+        bool expired = false;
+        uint8_t expired_idx;
+        portENTER_CRITICAL(&_debug_relay_mux);
+        expired_idx = _debug_relay.axis_idx();
+        _debug_relay.tick(now_ms, now_us, expired);
+        portEXIT_CRITICAL(&_debug_relay_mux);
+        if (expired) {
+            can_manager.set_debug_axis(DebugStream::DebugRelay::kNoAxis);
+            LogOutput::printf("Debug stream: axis %d lease expired at the gateway (no renewal)",
+                              int(MessageTools::axis_id_from_index(expired_idx)));
+        }
+        for (;;) {
+            portENTER_CRITICAL(&_debug_relay_mux);
+            bool have = _debug_relay.pop(_debug_batch);
+            uint32_t lost = _debug_relay.lost_samples();
+            uint32_t dropped = _debug_relay.dropped_batches();
+            portEXIT_CRITICAL(&_debug_relay_mux);
+            if (!have) break;
+            if (!DiyUsb::host_connected()) continue;  // drain, nobody reads it
+            _debug_msg.which_payload = Message_debug_sample_batch_tag;
+            DebugSampleBatch &b = _debug_msg.payload.debug_sample_batch;
+            b.axis_id = MessageTools::axis_id_from_index(_debug_batch.axis_idx);
+            b.first_seq = _debug_batch.first_seq;
+            b.sample_period_us = DebugStream::kSamplePeriodUs;
+            b.gateway_time_us = _debug_batch.gateway_time_us;
+            b.lost_samples = lost;
+            b.dropped_batches = dropped;
+            b.format = DebugStream::kRecordFormat;
+            b.samples.size = (pb_size_t)(_debug_batch.count * DebugStream::kRecordSize);
+            memcpy(b.samples.bytes, _debug_batch.records, b.samples.size);
+            send_message_to_host(_debug_msg);
+            taskYIELD();
+        }
+    }
 }
 
 bool CommManager::update_position_limits(float x_contact_point_min, float x_contact_point_max) {

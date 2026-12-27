@@ -136,6 +136,7 @@ bool LoadCellAds1256::try_get_reading_kg(float &reading_kg) const {
     if (!begin()) return false;
     ADS1256 &adc = adc_instance().ref();
     float raw = adc.readCurrentChannel() - _zero_point;
+    _last_unfiltered = raw;  // Plan 32: the debug stream's "raw" value
     reading_kg = filter_reading(raw);
     return true;
 }
