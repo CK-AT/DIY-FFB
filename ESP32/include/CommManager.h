@@ -82,6 +82,17 @@ class CommManager {
         }
         bool calc_input_force_sum(const AxisID *linked_axes, float &input_force);
         bool calc_input_force_sum(float &input_force);
+        // Linked primary: once per loop, before calc_input_force_sum(), take one
+        // queued force per partner axis (jitter buffer); false = use the newest
+        // received force as before (e.g. on a secondary, which consumes the
+        // primary's queue for its position instead).
+        void prepare_partner_forces(bool use_buffer);
+        uint32_t partner_force_bridged(void) const {
+            return _pf_bridged;
+        }
+        uint32_t partner_force_dropped(void) const {
+            return _pf_dropped;
+        }
         bool calc_input_force_sum(float own_force, float &input_force) {
             update_force(own_force);
             return calc_input_force_sum(input_force);
@@ -100,6 +111,11 @@ class CommManager {
         }
 
     private:
+        bool _pf_buffer_on = false;
+        float _pf_force[MessageTools::MAX_AXES_COUNT] = {};
+        bool _pf_valid[MessageTools::MAX_AXES_COUNT] = {};
+        uint32_t _pf_bridged = 0;
+        uint32_t _pf_dropped = 0;
         enum JoystickState {
             JOYSTICK_PRE_INIT,
             JOYSTICK_USB_UP,

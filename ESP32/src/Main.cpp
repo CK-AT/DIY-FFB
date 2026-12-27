@@ -769,6 +769,9 @@ void physics_task_func(void *pv_parameters) {
         const uint32_t t_loop_can1 = micros();
 
         if (config_manager.get_function_id() != FunctionID_FUNCTION_ID_UNDEFINED || static_balancer.is_calibrating()) {
+            // linked primary: partner forces through the jitter buffer (a secondary
+            // consumes the primary's queue for its position, see below)
+            comm_manager.prepare_partner_forces(config_manager.get_position_mode() == POSITION_MODE_USE_OWN);
             if (comm_manager.calc_input_force_sum(f_contact_point, f_in)) {
                 // calc_input_force_sum returns true if this is a subtractive axis -> invert result
                 f_in *= -1.0f;
@@ -905,14 +908,15 @@ void physics_task_func(void *pv_parameters) {
                                   (unsigned long)(ls.sum_rest / n), (unsigned long)ls.max_rest,
                                   (unsigned long)(ls.sum_total / n), (unsigned long)ls.max_total);
                 // second line: LogMessage.msg is limited to 140 characters
-                LogOutput::printf("Loop rest: us avg/max flt %lu/%lu sled %lu/%lu servo %lu/%lu tx %lu/%lu | lc rej %lu | >5ms %lu, max @%lus up | x bridged %lu drop %lu",
+                LogOutput::printf("Loop rest: us avg/max flt %lu/%lu sled %lu/%lu servo %lu/%lu tx %lu/%lu | lc rej %lu | >5ms %lu, max @%lus up | x br/dr %lu/%lu f %lu/%lu",
                                   (unsigned long)(ls.sum_flt / n), (unsigned long)ls.max_flt,
                                   (unsigned long)(ls.sum_sled / n), (unsigned long)ls.max_sled,
                                   (unsigned long)(ls.sum_servo / n), (unsigned long)ls.max_servo,
                                   (unsigned long)(ls.sum_tx / n), (unsigned long)ls.max_tx,
                                   (unsigned long)(load_cell ? load_cell->rejected_count() : 0), (unsigned long)ls.long_loops,
                                   (unsigned long)(ls.max_total_at_us / 1000000), (unsigned long)sec_extrapolated,
-                                  (unsigned long)sec_dropped);
+                                  (unsigned long)sec_dropped, (unsigned long)comm_manager.partner_force_bridged(),
+                                  (unsigned long)comm_manager.partner_force_dropped());
                 {
                     int32_t drift = 0, drift_ref = 0, drift_max = 0;
                     uint32_t drift_checks = 0;

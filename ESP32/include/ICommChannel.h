@@ -23,6 +23,14 @@ class ICommChannel {
         // Oldest not yet consumed position received from axis_id (every received
         // F&P frame is queued, get_position() only sees the newest); left = how
         // many are still queued after this one. Channels without a queue: false.
+        // Same queue, force and position of the oldest entry.
+        virtual bool pop_force_and_position(AxisID axis_id, float &f_contact_point, float &x_contact_point, uint8_t &left) {
+            (void)axis_id;
+            (void)f_contact_point;
+            (void)x_contact_point;
+            left = 0;
+            return false;
+        }
         virtual bool pop_position(AxisID axis_id, float &x_contact_point, uint8_t &left) {
             (void)axis_id;
             (void)x_contact_point;

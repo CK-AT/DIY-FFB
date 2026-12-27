@@ -240,13 +240,19 @@ bool CANManager::get_position(AxisID axis_id, float &x_contact_point) {
 }
 
 bool CANManager::pop_position(AxisID axis_id, float &x_contact_point, uint8_t &left) {
+    float f_unused;
+    return pop_force_and_position(axis_id, f_unused, x_contact_point, left);
+}
+
+bool CANManager::pop_force_and_position(AxisID axis_id, float &f_contact_point, float &x_contact_point, uint8_t &left) {
     left = 0;
     if (!MessageTools::check_axis_id(axis_id)) return false;
     PositionFifo &q = pos_fifo[MessageTools::axis_index_from_id(axis_id)];
     bool got = false;
     portENTER_CRITICAL(&_pos_fifo_mux);
     if (q.count > 0) {
-        x_contact_point = q.x[q.head];
+        f_contact_point = q.e[q.head].f_contact_point;
+        x_contact_point = q.e[q.head].x_contact_point;
         q.head = (q.head + 1) & 3;
         q.count--;
         got = true;
@@ -384,7 +390,7 @@ bool CANManager::try_process_high_prio_axis_frame(CanFrame &rx_frame, uint32_t n
                         q.head = (q.head + 1) & 3;
                         q.count--;
                     }
-                    q.x[(q.head + q.count) & 3] = axis_states[axis_idx].force_and_position.x_contact_point;
+                    q.e[(q.head + q.count) & 3] = axis_states[axis_idx].force_and_position;
                     q.count++;
                     portEXIT_CRITICAL(&_pos_fifo_mux);
                 }

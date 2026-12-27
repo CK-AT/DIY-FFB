@@ -1645,14 +1645,55 @@ bool CommManager::calc_input_force_sum(float &input_force) {
     // sums the cached fetch list.
     float f_sum = 0.0f;
     uint8_t n = _config_manager->get_force_fetch_count();
+    const AxisID own = get_axis_id();
     for (uint8_t i = 0; i < n; i++) {
         const ForceFetchEntry &entry = _config_manager->get_force_fetch_entry(i);
         float temp = 0.0f;
-        get_force(entry.axis_id, temp);  // get_force won't touch temp if the associated axis is not online
+        if (_pf_buffer_on && entry.axis_id != own && MessageTools::check_axis_id(entry.axis_id) &&
+            _pf_valid[MessageTools::axis_index_from_id(entry.axis_id)]) {
+            temp = _pf_force[MessageTools::axis_index_from_id(entry.axis_id)];  // jitter-buffered partner force
+        } else {
+            get_force(entry.axis_id, temp);  // get_force won't touch temp if the associated axis is not online
+        }
         f_sum += entry.sign * temp;
     }
     input_force = f_sum;
     return _config_manager->is_subtractive_axis();
+}
+
+// Partner forces on a linked primary: like the secondary's positions (Main.cpp),
+// each loop finds 0, 1 or 2 new frames from a partner (separate ADC clocks, send
+// time varying with the partner's loop runtime), so the force sum mixed a fresh
+// own force with a randomly 0..2 samples old partner force. One queued frame per
+// partner and loop instead, at most one in reserve (older dropped: clock drift);
+// an empty queue holds the last value (no extrapolation: forces are noisy).
+void CommManager::prepare_partner_forces(bool use_buffer) {
+    _pf_buffer_on = use_buffer && active_intercom_channel;
+    if (!_pf_buffer_on) {
+        for (uint8_t i = 0; i < MessageTools::MAX_AXES_COUNT; i++) _pf_valid[i] = false;
+        return;
+    }
+    const AxisID own = get_axis_id();
+    const uint8_t n = _config_manager->get_force_fetch_count();
+    for (uint8_t i = 0; i < n; i++) {
+        const AxisID axis_id = _config_manager->get_force_fetch_entry(i).axis_id;
+        if (axis_id == own || !MessageTools::check_axis_id(axis_id)) continue;
+        const uint8_t idx = MessageTools::axis_index_from_id(axis_id);
+        float f = 0.0f, x = 0.0f;
+        uint8_t left = 0;
+        bool got = active_intercom_channel->pop_force_and_position(axis_id, f, x, left);
+        while (got && left > 1) {
+            got = active_intercom_channel->pop_force_and_position(axis_id, f, x, left);
+            _pf_dropped++;
+        }
+        if (got) {
+            _pf_force[idx] = f;
+            _pf_valid[idx] = true;
+        } else if (_pf_valid[idx]) {
+            _pf_bridged++;  // nothing new: keep the last value
+        }
+        if (!is_online(axis_id)) _pf_valid[idx] = false;  // offline: back to get_force() semantics
+    }
 }
 
 bool CommManager::calc_final_position(float own_position, float &final_position) {

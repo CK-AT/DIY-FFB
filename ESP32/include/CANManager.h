@@ -105,6 +105,7 @@ class CANManager : public ICommChannel {
         bool get_force(AxisID axis_id, float &f_contact_point) override;
         bool get_position(AxisID axis_id, float &x_contact_point) override;
         bool pop_position(AxisID axis_id, float &x_contact_point, uint8_t &left) override;
+        bool pop_force_and_position(AxisID axis_id, float &f_contact_point, float &x_contact_point, uint8_t &left) override;
         bool get_position_limits(AxisID axis_id, float &x_contact_point_min, float &x_contact_point_max) override;
         bool get_function_id(AxisID axis_id, FunctionID &function_id) override;
         bool is_online(AxisID axis_id) override;
@@ -189,10 +190,12 @@ class CANManager : public ICommChannel {
             switch_bus_state(micros(), new_state);
         }
         AxisState axis_states[MessageTools::MAX_AXES_COUNT] = {};
-        // Every received F&P position, per axis (a linked secondary axis consumes
-        // one per loop, see Main.cpp); oldest dropped when full.
+        // Every received F&P frame, per sending axis (a linked secondary consumes
+        // the primary's positions, a linked primary its partners' forces, one per
+        // loop each, see Main.cpp / CommManager::prepare_partner_forces); oldest
+        // dropped when full.
         struct PositionFifo {
-            float x[4];
+            ForceAndPosition e[4];
             uint8_t head;
             uint8_t count;
         };
