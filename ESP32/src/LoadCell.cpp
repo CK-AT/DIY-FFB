@@ -8,7 +8,7 @@
 #include "Main.h"
 
 namespace {
-constexpr float k_adc_clock_mhz = 7.68f;     // crystal frequency used on ADS1256
+constexpr float k_adc_clock_mhz = 8.0f;      // ADS1256 clock: 8 MHz on this board (1041 SPS measured at DRATE 1000)
 constexpr float k_adc_vref = 2.5f;          // voltage reference
 constexpr float k_default_variance = 0.2f * 0.2f;
 constexpr float k_variance_min = 0.0001f;
@@ -74,6 +74,19 @@ class LoadCellADC {
             } else {
                 adc.setConversionFactor(1.0f);
             }
+
+            // Select the input pair ONCE. setChannel() writes MUX and then sends
+            // SYNC + WAKEUP, which restarts the conversion and the digital filter.
+            // It used to run on EVERY read (from LoadCellAds1256::begin()), so each
+            // sample waited the full post-SYNC settling time instead of one data
+            // period, plus busy-waits on DRDY inside sendCommand(): the axes ran at
+            // ~819-874 samples/s instead of the configured rate, with the "ADC read"
+            // taking 130-700 us (loop diagnostics, 2026-12-27).
+            adc.setChannel(cfg.channel_p, cfg.channel_n);
+            if (!wait_drdy_timeout(k_adc_drdy_timeout_us)) {
+                LogOutput::printf("ADS1256: DRDY timeout after channel select");
+                return false;
+            }
             initialized = true;
             return true;
         }
@@ -94,7 +107,9 @@ LoadCellADC &adc_instance() {
 }  // namespace
 
 bool LoadCellAds1256::begin() const {
-    return adc_instance().ensure_initialized(_cfg) && (adc_instance().ref().setChannel(_cfg.channel_p, _cfg.channel_n), true);
+    // Init only: the channel is selected once in ensure_initialized() (re-selecting
+    // it per read restarted every conversion, see there).
+    return adc_instance().ensure_initialized(_cfg);
 }
 
 void LoadCellAds1256::set_loadcell_rating(uint8_t load_cell_rating_u8) {

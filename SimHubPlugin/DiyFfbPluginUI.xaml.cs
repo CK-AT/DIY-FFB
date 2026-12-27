@@ -712,6 +712,34 @@ namespace DiyFfb
             UpdateSerialPortList();
         }
 
+        // Firmware >= 0.4.19: each axis logs one "Loop" line (rate, lost samples,
+        // section times) for the window since its last report. Older firmware ignores it.
+        private void btn_loop_timing_all_axes_Click(object sender, RoutedEventArgs e)
+        {
+            int sentCount = 0;
+            int totalCount = 0;
+            foreach (var axis in axes.Values)
+            {
+                if (axis.ID == AxisID.AxisUndefined || !axis.IsOnline)
+                {
+                    continue;
+                }
+                totalCount++;
+                if (SendAxisRequest(axis.ID, AxisRequestType.LoopTiming, null))
+                {
+                    sentCount++;
+                }
+            }
+            if (totalCount == 0)
+            {
+                SetDebugOutput("Loop timing: No axes online.", UiLogLevel.Warning);
+            }
+            else
+            {
+                SetDebugOutput($"Loop timing: Requested from {sentCount} of {totalCount} axes.");
+            }
+        }
+
         private void btn_restart_all_axes_Click(object sender, RoutedEventArgs e)
         {
             int sentCount = 0;
@@ -2224,6 +2252,44 @@ namespace DiyFfb
             ClearUiLog();
         }
 
+        // Copy: the lines currently shown (source filter applied), oldest first.
+        private void btn_copy_log_Click(object sender, RoutedEventArgs e)
+        {
+            CopyUiLogEntries(UiLogView.Cast<UiLogEntry>().ToList(), "log");
+        }
+
+        // Ctrl+C in the list: the selected lines (in log order), or all shown if none.
+        private void ListBox_UiLog_Copy(object sender, ExecutedRoutedEventArgs e)
+        {
+            var shown = UiLogView.Cast<UiLogEntry>().ToList();
+            var selected = new HashSet<UiLogEntry>(ListBox_UiLog.SelectedItems.Cast<UiLogEntry>());
+            var lines = selected.Count > 0 ? shown.Where(selected.Contains).ToList() : shown;
+            CopyUiLogEntries(lines, selected.Count > 0 ? "selected log lines" : "log");
+            e.Handled = true;
+        }
+
+        private void CopyUiLogEntries(IList<UiLogEntry> entries, string what)
+        {
+            var sb = new StringBuilder();
+            foreach (var entry in entries)
+            {
+                sb.Append(entry.Time).Append('\t')
+                  .Append(entry.Level).Append('\t')
+                  .Append(entry.Source).Append('\t')
+                  .Append(entry.Message).Append("\r\n");
+            }
+            try
+            {
+                Clipboard.SetText(sb.ToString());
+                SetDebugOutput($"Copied {entries.Count} {what} line(s) to the clipboard");
+            }
+            catch (Exception ex)
+            {
+                // The clipboard can be held open by another process (CLIPBRD_E_CANT_OPEN).
+                SetDebugOutput("Copy log failed: " + ex.Message, UiLogLevel.Warning);
+            }
+        }
+
         private void InitializeLogSourceFilters()
         {
             AddLogSourceFilter(UiLogSourceKind.Plugin, null, "Plugin");
@@ -2856,6 +2922,9 @@ namespace DiyFfb
                     break;
                 case AxisRequestType.StaticBalanceCalibration:
                     msg.AxisAction = new AxisAction { AxisId = axisId, StartStaticBalanceCalibration = true };
+                    break;
+                case AxisRequestType.LoopTiming:
+                    msg.AxisAction = new AxisAction { AxisId = axisId, ReportLoopTiming = true };
                     break;
                 case AxisRequestType.AxisConfigUpload:
                 case AxisRequestType.FunctionConfigUpload:

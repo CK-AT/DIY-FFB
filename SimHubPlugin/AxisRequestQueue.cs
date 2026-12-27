@@ -15,7 +15,8 @@ namespace DiyFfb
         Homing,
         StaticBalanceCalibration,
         AxisConfigUpload,
-        FunctionConfigUpload
+        FunctionConfigUpload,
+        LoopTiming
     }
 
     /// <summary>

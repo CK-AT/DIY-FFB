@@ -568,6 +568,8 @@ message AxisAction {
     bool return_active_function = 7;
     bool start_static_balance_calibration = 8;
     bool start_homing = 9;
+    // log one "Loop" timing line now (window since the last report), 0.4.19+
+    bool report_loop_timing = 10;
   }
 }
 

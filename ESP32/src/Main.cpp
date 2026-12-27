@@ -50,6 +50,9 @@ ShifterFunction shifter_function = {};
 #include "RTDebugOutput.h"
 
 uint8_t debug_flags = 0;
+// AxisAction.report_loop_timing: set from on_axis_action (CAN/USB handling runs
+// inside the physics task via comm_manager.process()), consumed by the loop report.
+static volatile bool loop_report_requested = false;
 
 /**********************************************************************************************/
 /*                                                                                            */
@@ -601,16 +604,46 @@ void physics_task_func(void *pv_parameters) {
     // real single-iteration hang (iterations stop), without the false reboots.
     esp_task_wdt_add(NULL);
 
+    // Loop diagnostics (axis loop rate investigation, 2026-12-26): CAN stats showed
+    // the axes completing only ~806-873 loops/s although the ADS1256 converts at
+    // 1000 SPS and every DRDY notifies this task. Each lost DRDY is a lost sample
+    // (the ADC overwrites it) and a longer, irregular dt. Count the two ways a
+    // sample can be lost and time the loop's sections; report one line over CAN
+    // every 10 s, only when samples were lost or the loop ran long; and on demand
+    // (AxisAction.report_loop_timing) for the window so far.
+    struct LoopStats {
+        uint32_t done = 0, missed = 0, sem_skip = 0;
+        uint32_t sum_adc = 0, max_adc = 0, sum_can = 0, max_can = 0;
+        uint32_t sum_phys = 0, max_phys = 0, sum_rest = 0, max_rest = 0;
+        uint32_t sum_total = 0, max_total = 0;
+        uint32_t window_start_us = 0;
+    };
+    static LoopStats ls;
+    static constexpr uint32_t k_loop_report_us = 10000000;
+    // One ADC data period at 1041 SPS (8 MHz clock); longer only delays the next sample.
+    static constexpr uint32_t k_loop_long_us = 960;
+    auto acc = [](uint32_t &sum, uint32_t &mx, uint32_t v) {
+        sum += v;
+        if (v > mx) mx = v;
+    };
+
     for (;;) {
         esp_task_wdt_reset();
         comm_manager.on_physics_task_tick();  // OTA self-test heartbeat
-        if (ulTaskNotifyTake(pdTRUE, 10) == 0) {
+        // ulTaskNotifyTake returns the notification count it cleared: one per DRDY.
+        // Anything above 1 means DRDYs piled up while the previous iteration ran,
+        // i.e. that many samples were overwritten in the ADC and lost.
+        uint32_t drdy_count = ulTaskNotifyTake(pdTRUE, 10);
+        if (drdy_count == 0) {
             continue;
         }
+        ls.missed += drdy_count - 1;
 
         if (config_manager.try_take_config_semaphore() == false) {
+            ls.sem_skip++;  // a whole sample (and physics step) dropped
             continue;
         }
+        const uint32_t t_loop0 = micros();
 
         // print the execution time averaged over multiple cycles
         static CycleTimer timer_pu("PU cycle time");
@@ -620,6 +653,7 @@ void physics_task_func(void *pv_parameters) {
 
         // Get the load_cell reading
         float load_cell_reading = load_cell->get_reading_kg();
+        const uint32_t t_loop_adc = micros();
 
         unsigned long now = micros();
         dt = (now - ti_prev) / 1000.0;
@@ -655,11 +689,13 @@ void physics_task_func(void *pv_parameters) {
         float f_raw_contact = f_load_cell * r_conv;
         f_contact_point = static_balancer.get_force(x_contact_point, f_raw_contact);
 
+        const uint32_t t_loop_can0 = micros();
 #ifdef HAS_CAN
         /* CommManager is designed to run CANManager's main processing from within the pedal task to ensure minimum latency on other axes' position
          * and force values */
         comm_manager.process();
 #endif
+        const uint32_t t_loop_can1 = micros();
 
         if (config_manager.get_function_id() != FunctionID_FUNCTION_ID_UNDEFINED || static_balancer.is_calibrating()) {
             if (comm_manager.calc_input_force_sum(f_contact_point, f_in)) {
@@ -676,6 +712,7 @@ void physics_task_func(void *pv_parameters) {
 
             comm_manager.calc_final_position(sim.get_x(), x_contact_point);
         }
+        const uint32_t t_loop_phys = micros();
 
         // SyncVib position delta — added in contact frame post-calc_final_position
         // (own_position is dropped on the floor for non-primary axes, so the
@@ -706,6 +743,36 @@ void physics_task_func(void *pv_parameters) {
         }
 
         comm_manager.send_force_and_position(f_contact_point, x_contact_point);
+
+        {
+            const uint32_t t_loop_end = micros();
+            ls.done++;
+            acc(ls.sum_adc, ls.max_adc, t_loop_adc - t_loop0);
+            acc(ls.sum_can, ls.max_can, t_loop_can1 - t_loop_can0);
+            acc(ls.sum_phys, ls.max_phys, t_loop_phys - t_loop_can1);
+            // "rest" = filter/static balance before CAN + sled/servo/broadcast after physics
+            acc(ls.sum_rest, ls.max_rest, (t_loop_can0 - t_loop_adc) + (t_loop_end - t_loop_phys));
+            acc(ls.sum_total, ls.max_total, t_loop_end - t_loop0);
+            if (ls.window_start_us == 0) ls.window_start_us = t_loop_end;
+            const uint32_t window = t_loop_end - ls.window_start_us;
+            const bool on_demand = loop_report_requested;
+            if (window >= k_loop_report_us || (on_demand && window > 0)) {
+                loop_report_requested = false;
+                if (on_demand || ls.missed > 0 || ls.sem_skip > 0 || ls.max_total > k_loop_long_us) {
+                    const uint32_t n = ls.done ? ls.done : 1;
+                    LogOutput::printf("Loop %lu.%lus: %luHz miss %lu sem %lu | us avg/max adc %lu/%lu can %lu/%lu phys %lu/%lu rest %lu/%lu tot %lu/%lu",
+                                      (unsigned long)(window / 1000000), (unsigned long)(window / 100000 % 10), (unsigned long)((uint64_t)ls.done * 1000000 / window),
+                                      (unsigned long)ls.missed, (unsigned long)ls.sem_skip,
+                                      (unsigned long)(ls.sum_adc / n), (unsigned long)ls.max_adc,
+                                      (unsigned long)(ls.sum_can / n), (unsigned long)ls.max_can,
+                                      (unsigned long)(ls.sum_phys / n), (unsigned long)ls.max_phys,
+                                      (unsigned long)(ls.sum_rest / n), (unsigned long)ls.max_rest,
+                                      (unsigned long)(ls.sum_total / n), (unsigned long)ls.max_total);
+                }
+                ls = LoopStats{};
+                ls.window_start_us = t_loop_end;
+            }
+        }
 
         if (debug_flags & DEBUG_INFO_0_CYCLE_TIMER) {
             timer_pu.bump_end();
@@ -742,6 +809,9 @@ void on_axis_action(const AxisAction &axis_action, CommChannel comm_channel) {
             break;
         case AxisAction_debug_flags_tag:
             debug_flags = axis_action.action.debug_flags;
+            break;
+        case AxisAction_report_loop_timing_tag:
+            loop_report_requested = true;
             break;
         case AxisAction_start_static_balance_calibration_tag:
             function_elements.disable();

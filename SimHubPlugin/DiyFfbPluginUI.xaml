@@ -812,6 +812,7 @@
                                             <Label Content="Auto Reconnect" Height="20" Width="130" Padding="0,0,0,0" VerticalContentAlignment="Center" FontFamily="Arial" HorizontalAlignment="Left" FontSize="10" Margin="4,0,0,0"/>
                                         </StackPanel>
                                         <styles:SHButtonPrimary x:Name="btn_restart_all_axes" Click="btn_restart_all_axes_Click" Width="160" Height="25" Content="Restart All Axes" HorizontalAlignment="Left" Margin="0,6,0,0" Padding="15,0,15,0" VerticalContentAlignment="Center" ToolTip="Send a restart command to every axis." />
+                                        <styles:SHButtonPrimary x:Name="btn_loop_timing_all_axes" Click="btn_loop_timing_all_axes_Click" Width="160" Height="25" Content="Report Loop Timing" HorizontalAlignment="Left" Margin="0,4,0,0" Padding="15,0,15,0" VerticalContentAlignment="Center" ToolTip="Every online axis logs one 'Loop' line: sample rate, lost samples and section times since its last report (firmware 0.4.19+)." />
                                         <TextBlock x:Name="Label_Status" Text="Disconnected" FontFamily="Arial" FontSize="10" Margin="0,6,0,0"/>
                                         <!-- Profile backup -->
                                         <Label Content="Profile Backup" FontFamily="Arial Black" FontSize="10" Height="20" Width="160" Padding="0,0,0,0" VerticalContentAlignment="Center" HorizontalAlignment="Left" Margin="0,12,0,0"/>
@@ -1061,6 +1062,7 @@
                                             <StackPanel DockPanel.Dock="Top" Height="18" Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Center">
                                                 <Label Content="Gateway Log" FontFamily="Arial Black" FontSize="12" Height="15" Width="130" Padding="0,0,0,0" VerticalAlignment="Center" HorizontalAlignment="Left" VerticalContentAlignment="Center" />
                                                 <styles:SHButtonPrimary x:Name="btn_clear_log" Click="btn_clear_log_Click" Width="55" Height="15" Content="Clear" HorizontalAlignment="Left" Margin="6,0,0,0" Padding="4,0,4,0" VerticalContentAlignment="Center" FontFamily="Arial" FontSize="9" />
+                                                <styles:SHButtonPrimary x:Name="btn_copy_log" Click="btn_copy_log_Click" Width="55" Height="15" Content="Copy" HorizontalAlignment="Left" Margin="6,0,0,0" Padding="4,0,4,0" VerticalContentAlignment="Center" FontFamily="Arial" FontSize="9" ToolTip="Copy the shown log lines (tab-separated). Ctrl+C in the list copies the selected lines." />
                                             </StackPanel>
                                             <TextBlock x:Name="TextBlock_Status" DockPanel.Dock="Top" Height="20" Width="520" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" Background="#00252525" FontSize="9" FontFamily="Arial" Padding="4,2,4,0" />
                                             <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Width="520" Margin="0,4,0,0">
@@ -1078,7 +1080,10 @@
                                                     </ItemsControl.ItemTemplate>
                                                 </ItemsControl>
                                             </StackPanel>
-                                            <ListBox x:Name="ListBox_UiLog" Width="520" Margin="0,4,0,0" Background="#00252525" BorderThickness="0" ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.CanContentScroll="True" VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling" ItemsSource="{Binding UiLogView}" Panel.ZIndex="-3">
+                                            <ListBox x:Name="ListBox_UiLog" Width="520" Margin="0,4,0,0" Background="#00252525" BorderThickness="0" ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.CanContentScroll="True" VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling" ItemsSource="{Binding UiLogView}" Panel.ZIndex="-3" SelectionMode="Extended">
+                                                <ListBox.CommandBindings>
+                                                    <CommandBinding Command="ApplicationCommands.Copy" Executed="ListBox_UiLog_Copy" />
+                                                </ListBox.CommandBindings>
                                                 <ListBox.ItemContainerStyle>
                                                     <Style TargetType="ListBoxItem">
                                                         <Setter Property="Padding" Value="0" />
