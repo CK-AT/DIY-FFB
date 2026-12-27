@@ -277,6 +277,7 @@ IFunction *on_config_update(IFunction *active_function, const FunctionConfig *fu
         servo->set_reversed(axis_cfg->b_motor_inverted);
         servo->set_homing_direction(to_homing_direction(axis_cfg));
         servo->set_cmd_filter(axis_cfg ? axis_cfg->servo_cmd_filter_01ms : 0);
+        servo->set_continuous_steps(axis_cfg && axis_cfg->servo_continuous_steps);
     }
     apply_oscillation_guard_config(axis_cfg);
     log_load_cell_filter(axis_cfg);
@@ -473,6 +474,7 @@ void setup() {
         // the stored config was applied in config_manager.init() above, before the
         // servo existed, so apply the servo-side settings here as well
         servo->set_cmd_filter(axis_cfg->servo_cmd_filter_01ms);
+        servo->set_continuous_steps(axis_cfg->servo_continuous_steps);
         // disable servo to reduce noise floor for load cell calibration (might be enabled after a restart)
         servo->disable();
         delay(100);
@@ -644,8 +646,18 @@ void physics_task_func(void *pv_parameters) {
         uint64_t sum_flt = 0, sum_sled = 0, sum_servo = 0, sum_tx = 0;
         uint32_t max_flt = 0, max_sled = 0, max_servo = 0, max_tx = 0;
         int64_t window_start_us = 0;
+        int64_t max_total_at_us = 0;  // uptime of the longest iteration, to match it with log lines
+        uint32_t long_loops = 0;      // iterations > 5 ms: one stall per report window, or periodic?
     };
     static LoopStats ls;
+    // Continuous step mode: the servo target computed in iteration n is sent at the
+    // start of iteration n+1, right after the DRDY wake-up, so consecutive move_to()
+    // calls are exactly one ADC period apart (at the end of the loop they jittered
+    // by +-200 us with the loop's runtime, which the continuous step generator, pacing
+    // each sample's steps over 960 us, has to absorb). Costs ~0.5 ms of latency on
+    // average, so burst mode keeps sending at the end of the iteration.
+    static float deferred_x_sled = 0.0f;
+    static bool deferred_move_valid = false;
     // Runtime of the previous iteration (t_loop0 -> t_loop_end, the same span as
     // LoopStats "tot"): the debug stream's loop_us byte (Plan 32 §2.3).
     uint32_t prev_loop_us = 0;
@@ -677,6 +689,14 @@ void physics_task_func(void *pv_parameters) {
         if (debug_flags & DEBUG_INFO_0_CYCLE_TIMER) {
             timer_pu.bump_start();
         }
+
+        uint32_t t_deferred_move = 0;
+        if (deferred_move_valid) {
+            const uint32_t t_move0 = micros();
+            servo->move_to(deferred_x_sled);
+            t_deferred_move = micros() - t_move0;
+        }
+        const uint32_t t_loop_adc0 = micros();
 
         // Get the load_cell reading
         float load_cell_reading = load_cell->get_reading_kg();
@@ -751,7 +771,13 @@ void physics_task_func(void *pv_parameters) {
         config_manager.release_config_semaphore();
         const uint32_t t_loop_sled = micros();
 
-        servo->move_to(x_sled);
+        if (axis_cfg->servo_continuous_steps) {
+            deferred_x_sled = x_sled;  // sent at the start of the next iteration
+            deferred_move_valid = true;
+        } else {
+            servo->move_to(x_sled);
+            deferred_move_valid = false;
+        }
         const uint32_t t_loop_servo = micros();
 
         // #define DEBUG_FILTER
@@ -780,16 +806,21 @@ void physics_task_func(void *pv_parameters) {
             const uint32_t t_loop_end = micros();
             prev_loop_us = t_loop_end - t_loop0;
             ls.done++;
-            acc(ls.sum_adc, ls.max_adc, t_loop_adc - t_loop0);
+            acc(ls.sum_adc, ls.max_adc, t_loop_adc - t_loop_adc0);
             acc(ls.sum_can, ls.max_can, t_loop_can1 - t_loop_can0);
             acc(ls.sum_phys, ls.max_phys, t_loop_phys - t_loop_can1);
             // "rest" = filter/static balance before CAN + sled/servo/broadcast after physics
             acc(ls.sum_rest, ls.max_rest, (t_loop_can0 - t_loop_adc) + (t_loop_end - t_loop_phys));
             acc(ls.sum_flt, ls.max_flt, t_loop_can0 - t_loop_adc);
             acc(ls.sum_sled, ls.max_sled, t_loop_sled - t_loop_phys);
-            acc(ls.sum_servo, ls.max_servo, t_loop_servo - t_loop_sled);
+            acc(ls.sum_servo, ls.max_servo, (t_loop_servo - t_loop_sled) + t_deferred_move);  // either place
             acc(ls.sum_tx, ls.max_tx, t_loop_end - t_loop_servo);
-            acc(ls.sum_total, ls.max_total, t_loop_end - t_loop0);
+            {
+                const uint32_t total = t_loop_end - t_loop0;
+                if (total > ls.max_total) ls.max_total_at_us = esp_timer_get_time();
+                if (total > 5000) ls.long_loops++;
+                acc(ls.sum_total, ls.max_total, total);
+            }
             const int64_t now_us = esp_timer_get_time();
             if (ls.window_start_us == 0) ls.window_start_us = now_us;
             const uint64_t window = (uint64_t)(now_us - ls.window_start_us);
@@ -805,12 +836,21 @@ void physics_task_func(void *pv_parameters) {
                                   (unsigned long)(ls.sum_rest / n), (unsigned long)ls.max_rest,
                                   (unsigned long)(ls.sum_total / n), (unsigned long)ls.max_total);
                 // second line: LogMessage.msg is limited to 140 characters
-                LogOutput::printf("Loop rest: us avg/max flt %lu/%lu sled %lu/%lu servo %lu/%lu tx %lu/%lu | lc rejected %lu",
+                LogOutput::printf("Loop rest: us avg/max flt %lu/%lu sled %lu/%lu servo %lu/%lu tx %lu/%lu | lc rej %lu | >5ms %lu, max @%lus up",
                                   (unsigned long)(ls.sum_flt / n), (unsigned long)ls.max_flt,
                                   (unsigned long)(ls.sum_sled / n), (unsigned long)ls.max_sled,
                                   (unsigned long)(ls.sum_servo / n), (unsigned long)ls.max_servo,
                                   (unsigned long)(ls.sum_tx / n), (unsigned long)ls.max_tx,
-                                  (unsigned long)(load_cell ? load_cell->rejected_count() : 0));
+                                  (unsigned long)(load_cell ? load_cell->rejected_count() : 0), (unsigned long)ls.long_loops,
+                                  (unsigned long)(ls.max_total_at_us / 1000000));
+                {
+                    int32_t drift = 0, drift_ref = 0, drift_max = 0;
+                    uint32_t drift_checks = 0;
+                    if (servo && servo->get_step_drift(drift, drift_ref, drift_max, drift_checks)) {
+                        LogOutput::printf("Servo: step drift %+ld (max |%ld|, vs filtered ref %+ld) over %lu standstill checks since lock-in",
+                                          (long)drift, (long)drift_max, (long)drift_ref, (unsigned long)drift_checks);
+                    }
+                }
                 ls = LoopStats{};
                 ls.window_start_us = now_us;
             }

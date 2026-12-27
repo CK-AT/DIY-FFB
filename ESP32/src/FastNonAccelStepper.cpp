@@ -2,6 +2,9 @@
 
 #include <driver/mcpwm.h>
 #include <driver/pcnt.h>
+#include <esp_timer.h>
+#include <hal/mcpwm_ll.h>
+#include <soc/mcpwm_struct.h>
 
 #include "LogOutput.h"
 
@@ -15,6 +18,12 @@
 #define POSITION_TRIGGER_THRESHOLD 1
 #define PCNT_FILTER_VALUE 1
 #define MCPWM_PCNT_MAX_ALLOWED_MOVEMENT_IN_OPPOSITE_DIR_TILL_STOP 50
+// Continuous mode: lowest pulse rate. 2.5 kHz = 400 us period, so a stop requested
+// in one sample has always finished (STOP_EMPTY lets the period run out) before
+// the next sample, where a direction change may then switch DIR.
+#define CONT_MIN_SPEED_IN_HZ (uint32_t)2500
+// DIR setup time before the first STEP edge after a direction change
+#define DIR_SETUP_US 5
 
 /************************************************************************/
 /*								Implementation */
@@ -78,7 +87,7 @@ void FastNonAccelStepper::set_max_speed(uint32_t speed) {
 
     // Update the MCPWM timer with the new frequency
     if (_max_speed > 0) {
-        mcpwm_set_frequency(MCPWM_UNIT_0, MCPWM_TIMER_0, _max_speed);
+        set_pwm_frequency(_max_speed);
         force_stop();
     } else {
         force_stop();
@@ -88,6 +97,14 @@ void FastNonAccelStepper::set_max_speed(uint32_t speed) {
 void FastNonAccelStepper::move(long steps_to_move, bool blocking) {
     // stop previous move
     force_stop();
+    // coming from continuous mode: back to immediate register updates and max rate
+    if (_cont_period_us > 0 || _pwm_freq != _max_speed) {
+        wait_period_done();
+        set_update_on_tez(false);
+        if (_pwm_freq != _max_speed) set_pwm_frequency(_max_speed);
+    }
+    _run_dir = 0;  // this path sets DIR itself
+    _reversing = false;
 
     long abs_steps_to_move = abs(steps_to_move);
 
@@ -161,7 +178,171 @@ void FastNonAccelStepper::move(long steps_to_move, bool blocking) {
     }
 }
 
+// mcpwm_set_frequency() keeps the duty cycle by scaling the previous compare value
+// by new/old period with truncation; with the legacy driver's 1 MHz timer clock the
+// max speed is a 2-tick period, so frequent changes (continuous mode: one per
+// sample) let it decay to 0 % duty, i.e. no pulses at all (seen in 0.4.25).
+// Re-set the duty cycle explicitly after every change.
+void FastNonAccelStepper::set_pwm_frequency(uint32_t freq) {
+    mcpwm_set_frequency(MCPWM_UNIT_0, MCPWM_TIMER_0, freq);
+    mcpwm_set_duty(MCPWM_UNIT_0, MCPWM_TIMER_0, MCPWM_OPR_A, PWM_DUTY_CYCLE);
+    _pwm_freq = freq;
+}
+
+// Period and compare value: update at the end of the running period (TEZ) or at
+// once. The legacy driver's mcpwm_set_frequency() may apply a shorter period at
+// once while the counter is already past it; the counter then runs to the end of
+// its 16-bit range (up to ~65 ms without pulses) before the catch-up: continuous
+// mode (0.4.31) felt "extremely jittery and abrupt". In continuous mode the rate
+// is therefore written directly, latched at TEZ.
+void FastNonAccelStepper::set_update_on_tez(bool on_tez) {
+    if (on_tez) {
+        mcpwm_ll_timer_enable_update_period_on_tez(&MCPWM0, 0, true);
+        mcpwm_ll_operator_enable_update_compare_on_tez(&MCPWM0, 0, 0, true);
+    } else {
+        mcpwm_ll_timer_update_period_at_once(&MCPWM0, 0);
+        mcpwm_ll_operator_update_compare_at_once(&MCPWM0, 0, 0);
+    }
+}
+
+// After force_stop() the running period still completes (STOP_EMPTY). Before the
+// period may be changed "at once" (back to the legacy burst path), wait for that,
+// for the same reason as above. At most one period: <= 400 us in continuous mode.
+void FastNonAccelStepper::wait_period_done() {
+    if (_pwm_freq == 0) return;
+    const int64_t period_us = (int64_t)(1000000UL / _pwm_freq) + 2;
+    const int64_t elapsed = esp_timer_get_time() - _stop_time_us;
+    if (elapsed < period_us) delayMicroseconds((uint32_t)(period_us - elapsed));
+}
+
+// Continuous mode rate change (timer 0, operator 0, comparator A, 50 % duty).
+void FastNonAccelStepper::set_pwm_frequency_on_tez(uint32_t freq) {
+    uint32_t peak = _timer_hz / freq;
+    if (peak < 2) peak = 2;
+    if (peak > 65535) peak = 65535;
+    // Always latched at the end of the running period, never "at once": the pulses
+    // are spread over the whole sample period, so the last period of a sample often
+    // still runs out (STOP_EMPTY) when the next sample starts, although the control
+    // ISR has already cleared _is_running. 0.4.36/37 wrote "at once" when not
+    // _is_running; whenever the timer was already past the new, shorter period it
+    // counted on to 65535 (up to ~65 ms without pulses at 1 MHz) and then caught
+    // up: "jumps at irregular intervals". Set every time: a blocking burst move in
+    // between switches to "at once".
+    set_update_on_tez(true);
+    mcpwm_ll_timer_set_peak(&MCPWM0, 0, peak, false);
+    mcpwm_ll_operator_set_compare_value(&MCPWM0, 0, 0, peak / 2);
+    _pwm_freq = freq;
+}
+
+// Control counter: stop the generator after `steps` more pulses in `dir` (and
+// after a few in the opposite direction, as in move()). Re-armed while running.
+void FastNonAccelStepper::arm_control_counter(int8_t dir, int16_t steps) {
+    const int16_t high_limit = dir > 0 ? steps : (int16_t)MCPWM_PCNT_MAX_ALLOWED_MOVEMENT_IN_OPPOSITE_DIR_TILL_STOP;
+    const int16_t low_limit = dir > 0 ? (int16_t)-MCPWM_PCNT_MAX_ALLOWED_MOVEMENT_IN_OPPOSITE_DIR_TILL_STOP : (int16_t)-steps;
+    _overflow_count_control = 0;
+    // Same order as move(): the new limits are only loaded by a counter reset, so
+    // the clear must come AFTER setting them (0.4.31-0.4.38 cleared only before:
+    // every sample ran with the previous sample's stop limits).
+    pcnt_counter_pause(PCNT_UNIT_1);
+    pcnt_counter_clear(PCNT_UNIT_1);
+    pcnt_set_event_value(PCNT_UNIT_1, PCNT_EVT_H_LIM, high_limit);
+    pcnt_set_event_value(PCNT_UNIT_1, PCNT_EVT_L_LIM, low_limit);
+    pcnt_event_enable(PCNT_UNIT_1, PCNT_EVT_H_LIM);
+    pcnt_event_enable(PCNT_UNIT_1, PCNT_EVT_L_LIM);
+    pcnt_counter_clear(PCNT_UNIT_1);
+    pcnt_counter_resume(PCNT_UNIT_1);
+}
+
+void FastNonAccelStepper::set_continuous_mode(uint32_t period_us) {
+    if (period_us == _cont_period_us) return;
+    _cont_period_us = period_us;
+    // either way, start from a clean state at the max rate
+    force_stop();
+    wait_period_done();
+    set_update_on_tez(false);
+    if (_pwm_freq != _max_speed) set_pwm_frequency(_max_speed);
+    if (period_us > 0) set_update_on_tez(true);
+    _run_dir = 0;
+    _reversing = false;
+}
+
+// Continuous mode (first spread attempt 0.4.22-0.4.26 stopped and restarted the
+// generator every sample and cut moves off mid-pulse whenever the next sample came
+// early, which made the axis erratic). Here the generator keeps running: each call
+// only re-targets it (stop counter re-armed, rate latched at the end of the running
+// period). The position counter (PCNT unit 0) tracks every real pulse, so the
+// remaining steps are always exact and timing errors self-correct in the next
+// sample. The output is never forced: the 0.4.31 version forced STEP low on a
+// direction change, which cut a just-started pulse short; our PCNT counted it, the
+// drive (input filter) did not, and the step drift wandered by +-10. Now a direction
+// change only requests the stop (STOP_EMPTY: the running period completes) and
+// switches DIR in a later sample, once that period is over plus the setup time.
+void FastNonAccelStepper::stream_to(long target_pos) {
+    const long pos = get_current_position();
+    const long remaining = constrain(target_pos - pos, -(long)PCNT_MIN_MAX_THRESHOLD, (long)PCNT_MIN_MAX_THRESHOLD);
+    _target_position = pos + remaining;
+    const long abs_remaining = remaining < 0 ? -remaining : remaining;
+    const int8_t dir = remaining > 0 ? 1 : -1;
+    // Stall detector (user report 0.4.38: the axis stayed mid-travel with the target
+    // far away and only moved again once the direction flipped). Snapshot of the
+    // generator state after 20 samples (~20 ms) without any position change.
+    if (abs_remaining > 20 && pos == _stall_last_pos) {
+        if (++_stall_samples == 20) {
+            int16_t ctrl = 0;
+            pcnt_get_counter_value(PCNT_UNIT_1, &ctrl);
+            _stall.remaining = remaining;
+            _stall.dir = dir;
+            _stall.run_dir = _run_dir;
+            _stall.running = _is_running;
+            _stall.freq = _pwm_freq;
+            _stall.timer_peak = mcpwm_ll_timer_get_peak(&MCPWM0, 0, false);
+            _stall.timer_count = mcpwm_ll_timer_get_count_value(&MCPWM0, 0);
+            _stall.timer_start_cmd = MCPWM0.timer[0].timer_cfg1.timer_start;
+            _stall.ctrl_count = ctrl;
+            _stall.since_stop_us = (int32_t)(esp_timer_get_time() - _stop_time_us);
+            _stall.events++;
+        }
+    } else {
+        _stall_samples = 0;
+    }
+    _stall_last_pos = pos;
+    // _is_running is not trusted here (0.4.39 stall snapshots: flag 1 while the
+    // timer was stopped, so the generator was never restarted and the axis stayed
+    // mid-travel until the direction flipped). The hardware state is driven
+    // explicitly instead: stop at the target, start on every moving sample.
+    if (abs_remaining <= POSITION_TRIGGER_THRESHOLD) {
+        force_stop();  // at target; a running period completes (STOP_EMPTY)
+        _reversing = false;
+        return;
+    }
+    if (dir != _run_dir) {
+        if (!_reversing) {
+            force_stop();  // let the period run out; reverse in a later sample
+            _reversing = true;
+            return;
+        }
+        const int64_t period_us = _pwm_freq ? (int64_t)(1000000UL / _pwm_freq) + 1 : 1000;
+        if (esp_timer_get_time() - _stop_time_us < period_us + DIR_SETUP_US) return;  // still finishing
+        digitalWrite(_dir_pin, dir > 0 ? _dir_level_forward_b : _dir_level_backward_b);
+        _run_dir = dir;
+        _reversing = false;
+        delayMicroseconds(DIR_SETUP_US);
+    }
+    arm_control_counter(dir, (int16_t)abs_remaining);
+    const uint64_t rate = (uint64_t)abs_remaining * 1000000ULL / _cont_period_us;
+    const uint32_t freq = (uint32_t)constrain(rate, (uint64_t)CONT_MIN_SPEED_IN_HZ, (uint64_t)_max_speed);
+    if (freq != _pwm_freq) set_pwm_frequency_on_tez(freq);
+    // every moving sample: harmless while running (START_NO_STOP keeps it running),
+    // restarts a timer that stopped whatever the flag says
+    _is_running = true;
+    mcpwm_start(MCPWM_UNIT_0, MCPWM_TIMER_0);
+}
+
 void FastNonAccelStepper::move_to(long target_pos, bool blocking) {
+    if (_cont_period_us > 0 && !blocking) {
+        stream_to(target_pos);
+        return;
+    }
     long current_pos = get_current_position();
     long position_change = constrain(target_pos - current_pos, -MAX_ALLOWED_POSITION_CHANGE_PER_CYCLE, MAX_ALLOWED_POSITION_CHANGE_PER_CYCLE);
     _target_position = current_pos + position_change;
@@ -210,6 +391,10 @@ void FastNonAccelStepper::init_mcpwm() {
     pwm_config.duty_mode = MCPWM_DUTY_MODE_0;
 
     mcpwm_init(MCPWM_UNIT_0, MCPWM_TIMER_0, &pwm_config);
+    _pwm_freq = _max_speed;
+    // timer clock, for the direct period writes in continuous mode (the legacy
+    // driver sets it up; 500 kHz at its 1 MHz default is a 2-tick period)
+    _timer_hz = mcpwm_ll_timer_get_peak(&MCPWM0, 0, false) * _max_speed;
 }
 
 void FastNonAccelStepper::init_pcnt_multiturn() {
@@ -302,9 +487,10 @@ void IRAM_ATTR FastNonAccelStepper::control_pcnt_isr(void* arg) {
 }
 
 void FastNonAccelStepper::force_stop() {
-    // stop mcpwm
+    // stop mcpwm (STOP_EMPTY: the running period completes, no pulse is cut short)
     mcpwm_stop(MCPWM_UNIT_0, MCPWM_TIMER_0);
     _is_running = false;
+    _stop_time_us = esp_timer_get_time();
 }
 
 void FastNonAccelStepper::set_current_position(int32_t new_position_i32) {
@@ -329,6 +515,10 @@ bool FastNonAccelStepper::is_running() {
 
 void FastNonAccelStepper::keep_running_in_dir(bool forward_dir, uint32_t speed) {
     force_stop();
+    wait_period_done();
+    set_update_on_tez(false);
+    _run_dir = 0;
+    _reversing = false;
 
     pcnt_counter_pause(PCNT_UNIT_1);
     pcnt_counter_clear(PCNT_UNIT_1);

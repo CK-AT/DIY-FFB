@@ -74,14 +74,81 @@ void A6Servo::apply_servo_cfg(void) {
     uint16_t c01_22 = 0xFFFF, c01_23 = 0xFFFF;
     read_hold_register<uint16_t>(0x0122, c01_22);
     read_hold_register<uint16_t>(0x0123, c01_23);
-    LogOutput::printf("A6Servo: cmd filter %u.%u ms%s (drive C01.22=%u C01.23=%u)", (unsigned)(wanted / 10), (unsigned)(wanted % 10),
+    LogOutput::printf("A6Servo: steps %s, cmd filter %u.%u ms%s (drive C01.22=%u C01.23=%u)", _continuous_steps ? "continuous" : "burst",
+                      (unsigned)(wanted / 10), (unsigned)(wanted % 10),
                       write_failed ? " REFUSED (applies after restart)" : "", (unsigned)c01_22,
                       (unsigned)c01_23);
+}
+
+// Compares our step counter with the drive's input pulse count U40.12 (0x4012,
+// reference units = steps). Their difference is fixed by homing/lock-in and changes
+// only if a pulse is lost or counted extra (e.g. a pulse train cut off mid-pulse
+// while DIR changes). First version (0.4.30) compared against U40.14 (absolute
+// position reference) and reported +-7..10 steps on a dithering axis that always
+// returned to 0: that register is presumably after the C01.22 filter, so it lags a
+// few ms behind. Now a check only counts when the axis has not moved for
+// k_still_ms (> 3 filter time constants) and the step counter is also unchanged
+// across the Modbus reads; U40.14 is still compared, as a reference. The log line
+// needs a drift seen in 2 consecutive checks and is rate-limited (the CAN log
+// channel was flooded otherwise). Re-based whenever the axis is not locked in.
+void A6Servo::check_step_drift(void) {
+    static constexpr uint32_t k_still_ms = 10;
+    static constexpr int64_t k_log_interval_us = 5000000;
+    if (_state != State::Enabled || _homing_state != HomingState::LockedIn) {
+        _drift_base_valid = false;
+        return;
+    }
+    const int32_t steps_before = _stepper_engine->get_current_position();
+    delay(k_still_ms);
+    if (_stepper_engine->get_current_position() != steps_before) return;  // moving
+    int32_t drive_pulses = 0, drive_ref = 0;
+    if (read_hold_register<int32_t>(0x4012, drive_pulses) != Modbus::Error::SUCCESS) return;
+    if (read_hold_register<int32_t>(0x4014, drive_ref) != Modbus::Error::SUCCESS) return;
+    if (_stepper_engine->get_current_position() != steps_before) return;  // moved during the reads
+    const int32_t diff = steps_before - drive_pulses;
+    const int32_t diff_ref = steps_before - drive_ref;
+    if (!_drift_base_valid) {
+        _drift_base = diff;
+        _drift_base_ref = diff_ref;
+        _drift_base_valid = true;
+        _drift = 0;
+        _drift_ref = 0;
+        _drift_max_abs = 0;
+        _drift_checks = 0;
+        _drift_prev = 0;
+        _drift_logged = 0;
+        return;
+    }
+    const int32_t drift = diff - _drift_base;
+    _drift = drift;
+    _drift_ref = diff_ref - _drift_base_ref;
+    _drift_checks++;
+    const int32_t abs_drift = drift < 0 ? -drift : drift;
+    if (abs_drift > _drift_max_abs) _drift_max_abs = abs_drift;
+    const int64_t now = esp_timer_get_time();
+    if (drift == _drift_prev && drift != _drift_logged && (now - _drift_log_time_us) >= k_log_interval_us) {
+        LogOutput::printf("A6Servo: step drift %+ld steps (was %+ld), %lu checks: pulses lost or counted extra", (long)drift, (long)_drift_logged,
+                          (unsigned long)_drift_checks);
+        _drift_logged = drift;
+        _drift_log_time_us = now;
+    }
+    _drift_prev = drift;
 }
 
 void A6Servo::periodic_task_func(void) {
     if (_servo_cfg_pending) {
         apply_servo_cfg();
+    }
+    check_step_drift();
+    // continuous step mode stall snapshots (see FastNonAccelStepper::stream_to)
+    {
+        const FastNonAccelStepper::StallSnapshot st = _stepper_engine->stall_snapshot();
+        if (st.events != _stall_logged) {
+            _stall_logged = st.events;
+            LogOutput::printf("A6Servo: STALL #%lu rem %ld dir %d/%d run %d f %lu pk %lu cnt %lu cmd %lu ctrl %d stop %ldus ago", (unsigned long)st.events,
+                              (long)st.remaining, st.dir, st.run_dir, st.running ? 1 : 0, (unsigned long)st.freq, (unsigned long)st.timer_peak,
+                              (unsigned long)st.timer_count, (unsigned long)st.timer_start_cmd, st.ctrl_count, (long)st.since_stop_us);
+        }
     }
     if (ti_pause_end && (esp_timer_get_time() > ti_pause_end)) {
         ti_pause_end = 0;

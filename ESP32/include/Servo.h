@@ -34,6 +34,22 @@ class Servo {
         virtual void set_homing_direction(HomingDirection homing_dir) {
             (void)homing_dir;
         }
+        // Step drift diagnostic: our step counter vs the pulses the drive received.
+        // drift = change of that difference since lock-in (0 = no step lost or
+        // gained); drift_ref = the same against the drive's (filtered) position
+        // reference, for comparison; false if the servo has no such diagnostic.
+        virtual bool get_step_drift(int32_t &drift, int32_t &drift_ref, int32_t &max_abs_drift, uint32_t &checks) {
+            (void)drift;
+            (void)drift_ref;
+            (void)max_abs_drift;
+            (void)checks;
+            return false;
+        }
+        // AxisConfig.servo_continuous_steps: keep the step generator running and
+        // spread each sample's steps over the sample period instead of a burst.
+        virtual void set_continuous_steps(bool on) {
+            (void)on;
+        }
         // AxisConfig.servo_cmd_filter_01ms: drive position reference low-pass filter
         // time constant in 0.1 ms (0 = off). Applied asynchronously by the servo.
         virtual void set_cmd_filter(uint16_t tenth_ms) {

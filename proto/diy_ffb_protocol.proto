@@ -210,6 +210,10 @@ message AxisConfig {
   // Drive position reference low-pass filter (A6 C01.22) in 0.1 ms. 0 = firmware
   // default 5.0 ms (the value used before 0.4.25); 1 = 0.1 ms, practically off. 0.4.26+
   uint32 servo_cmd_filter_01ms = 23;
+  // Servo step output: false = each physics step's pulses go out as one burst at
+  // the max pulse rate (default); true = the step generator keeps running and each
+  // sample's steps are spread evenly over the sample period. 0.4.31+
+  bool servo_continuous_steps = 24;
 }
 
 enum ControllerAxis {

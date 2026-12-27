@@ -29,6 +29,22 @@ class A6Servo : public Servo {
         // Called from the physics task (config update): only records the value. The
         // Modbus write blocks for milliseconds, so it happens in setup() or in the
         // servo task (periodic_task_func), never in the physics loop.
+        bool get_step_drift(int32_t &drift, int32_t &drift_ref, int32_t &max_abs_drift, uint32_t &checks) override {
+            drift = _drift;
+            drift_ref = _drift_ref;
+            max_abs_drift = _drift_max_abs;
+            checks = _drift_checks;
+            return true;
+        }
+        // Period = one ADC sample at 1041 SPS (8 MHz clock): the steps of a sample
+        // take exactly until the next sample is due.
+        void set_continuous_steps(bool on) override {
+            if (_stepper_engine) _stepper_engine->set_continuous_mode(on ? 960 : 0);
+            if (on != _continuous_steps) {
+                _continuous_steps = on;
+                _servo_cfg_pending = true;
+            }
+        }
         void set_cmd_filter(uint16_t tenth_ms) override {
             if (tenth_ms != _cmd_filter_wanted) {
                 _cmd_filter_wanted = tenth_ms;
@@ -112,11 +128,28 @@ class A6Servo : public Servo {
         float _spd_locked_in = 6000.0;
         float _trq_open_loop = 10.0;
         float _spd_open_loop = 200.0;
-        // AxisConfig.servo_cmd_filter_01ms (C01.22, 0.1 ms)
+        // AxisConfig.servo_cmd_filter_01ms (C01.22, 0.1 ms), servo_continuous_steps
+        volatile bool _continuous_steps = false;
         volatile uint16_t _cmd_filter_wanted = 0;
         uint16_t _cmd_filter_applied = 0xFFFF;  // unknown until written
         volatile bool _servo_cfg_pending = false;
         void apply_servo_cfg(void);
+        // Step drift diagnostic (servo task): our step counter minus the drive's
+        // input pulse count U40.12 is constant unless pulses are lost or counted
+        // extra. U40.14 (absolute position reference) is compared as well, for
+        // reference: it is presumably after the C01.22 filter.
+        bool _drift_base_valid = false;
+        int32_t _drift_base = 0;
+        int32_t _drift_base_ref = 0;
+        volatile int32_t _drift = 0;
+        volatile int32_t _drift_ref = 0;
+        volatile int32_t _drift_max_abs = 0;
+        volatile uint32_t _drift_checks = 0;
+        int32_t _drift_prev = 0;
+        int32_t _drift_logged = 0;
+        int64_t _drift_log_time_us = 0;
+        void check_step_drift(void);
+        uint32_t _stall_logged = 0;
         bool _reverse_motion = false;
         HomingDirection _homing_direction = HomingDirection::Negative;
         uint16_t _last_fault_code = 0;

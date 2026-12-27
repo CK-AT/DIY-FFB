@@ -961,6 +961,14 @@ namespace DiyFfb
             config.ServoCmdFilter01Ms = Math.Max(1u, (uint)Math.Round(Math.Min(Math.Max(ms, 0f), 100f) * 10f));
         }
 
+        // Axis-level only, like the cmd filter and the transition settings.
+        private void ContinuousSteps_Changed(object sender, RoutedEventArgs e)
+        {
+            if (config == null || _suppressTransitionUi) return;
+            if (_editingMode != AxisEditingMode.AxisBase) return;
+            config.ServoContinuousSteps = ContinuousSteps_check.IsChecked == true;
+        }
+
         private void Transition_LostFocus(object sender, RoutedEventArgs e)
         {
             if (config == null) return;
@@ -980,6 +988,11 @@ namespace DiyFfb
                 bool editable = _editingMode == AxisEditingMode.AxisBase;
                 TextTransitionVMax.IsEnabled = editable;
                 TextTransitionRampMs.IsEnabled = editable;
+                if (ContinuousSteps_check != null)
+                {
+                    ContinuousSteps_check.IsChecked = config.ServoContinuousSteps;
+                    ContinuousSteps_check.IsEnabled = editable;
+                }
                 if (TextServoCmdFilter != null)
                 {
                     uint filter01Ms = config.ServoCmdFilter01Ms != 0 ? config.ServoCmdFilter01Ms : ServoCmdFilterDefault01Ms;
