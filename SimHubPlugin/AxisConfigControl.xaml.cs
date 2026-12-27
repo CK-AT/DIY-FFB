@@ -354,8 +354,7 @@ namespace DiyFfb
         {
             AxisConfig new_config = new AxisConfig();
             new_config.AxisId = axis_id;
-            new_config.KfConstVel = new KFConstVelConfig();
-            new_config.KfConstVel.NoiseScaling = 128;
+            new_config.KfConstVel = new KFConstVelConfig();  // bandwidth 0 = firmware default (10 Hz)
             new_config.BLoadcellInverted = false;
             new_config.BMotorInverted = false;
             new_config.GeneralKinematic = BuildDefaultGeneralKinematicConfig();
@@ -513,24 +512,30 @@ namespace DiyFfb
 
             Slider_LC_rate.Value = Math.Round(config.FMaxLoadcell / 9.81);
 
-            switch (config.LoadCellFilterConfigCase)
+            // Showing the config must not write it back: a bandwidth of 0 (firmware
+            // default) is shown as 10 Hz but stays 0 until the user moves the slider.
+            _suppressKfUi = true;
+            try
             {
-                case AxisConfig.LoadCellFilterConfigOneofCase.KfConstVel:
-                    Slider_KF.Value = config.KfConstVel.NoiseScaling;
+                if (config.LoadCellFilterConfigCase == AxisConfig.LoadCellFilterConfigOneofCase.FilterNone)
+                {
+                    KF_filter_order.SelectedIndex = 1;
+                    sp_filter_slider.Visibility = Visibility.Hidden;
+                }
+                else
+                {
+                    // KF const. vel., or nothing set (the firmware runs that, and the
+                    // removed const. accel. model, as const. vel. at the default)
+                    float bw = config.LoadCellFilterConfigCase == AxisConfig.LoadCellFilterConfigOneofCase.KfConstVel ? config.KfConstVel.BandwidthHz : 0f;
+                    Slider_KF.Value = bw > 0f ? bw : KfDefaultBandwidthHz;
                     KF_filter_order.SelectedIndex = 0;
                     sp_filter_slider.Visibility = Visibility.Visible;
-                    break;
-                case AxisConfig.LoadCellFilterConfigOneofCase.KfConstAccel:
-                    Slider_KF.Value = config.KfConstAccel.NoiseScaling;
-                    KF_filter_order.SelectedIndex = 1;
-                    sp_filter_slider.Visibility = Visibility.Visible;
-                    break;
-                case AxisConfig.LoadCellFilterConfigOneofCase.FilterNone:
-                    KF_filter_order.SelectedIndex = 2;
-                    sp_filter_slider.Visibility = Visibility.Hidden;
-                    break;
-                default:
-                    break;
+                }
+                UpdateKfLabel();
+            }
+            finally
+            {
+                _suppressKfUi = false;
             }
 
             // spindle pitch
@@ -684,18 +689,17 @@ namespace DiyFfb
                 switch (KF_filter_order.SelectedIndex)
                 {
                     case 0:
-                        config.KfConstVel = new KFConstVelConfig();
-                        config.KfConstVel.NoiseScaling = (uint)Slider_KF.Value;
                         sp_filter_slider.Visibility = Visibility.Visible;
+                        if (_suppressKfUi) break;
+                        if (config.LoadCellFilterConfigCase != AxisConfig.LoadCellFilterConfigOneofCase.KfConstVel)
+                        {
+                            config.KfConstVel = new KFConstVelConfig { BandwidthHz = (float)Slider_KF.Value };
+                        }
                         break;
                     case 1:
-                        config.KfConstAccel = new KFConstAccelConfig();
-                        config.KfConstAccel.NoiseScaling = (uint)Slider_KF.Value;
-                        sp_filter_slider.Visibility = Visibility.Visible;
-                        break;
-                    case 2:
-                        config.FilterNone = true;
                         sp_filter_slider.Visibility = Visibility.Hidden;
+                        if (_suppressKfUi) break;
+                        config.FilterNone = true;
                         break;
                     default:
                         break;
@@ -728,20 +732,31 @@ namespace DiyFfb
             label_LC_rate.Content = String.Format("Loadcell rating: {0:F0}kg", e.NewValue);
         }
 
+        // Kalman natural frequency in Hz (KFConstVelConfig.bandwidth_hz, 0 = firmware
+        // default, shown as KfDefaultBandwidthHz).
+        private const float KfDefaultBandwidthHz = 10f;
+        private bool _suppressKfUi;
+
+        private void UpdateKfLabel()
+        {
+            if (label_KF == null || Slider_KF == null) return;
+            bool isDefault = config != null && config.LoadCellFilterConfigCase == AxisConfig.LoadCellFilterConfigOneofCase.KfConstVel
+                             && config.KfConstVel.BandwidthHz <= 0f;
+            label_KF.Content = string.Format(CultureInfo.CurrentCulture, "Bandwidth: {0:0.0} Hz{1}", Slider_KF.Value, isDefault ? " (default)" : "");
+        }
+
         private void Slider_KF_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
         {
-            switch (config.LoadCellFilterConfigCase)
+            if (config != null && !_suppressKfUi && config.LoadCellFilterConfigCase != AxisConfig.LoadCellFilterConfigOneofCase.FilterNone)
             {
-                case AxisConfig.LoadCellFilterConfigOneofCase.KfConstVel:
-                    config.KfConstVel.NoiseScaling = (uint)e.NewValue;
-                    break;
-                case AxisConfig.LoadCellFilterConfigOneofCase.KfConstAccel:
-                    config.KfConstAccel.NoiseScaling = (uint)e.NewValue;
-                    break;
-                default:
-                    break;
+                // also turns "nothing set" (e.g. an old const. accel. config) into const. vel.
+                if (config.LoadCellFilterConfigCase != AxisConfig.LoadCellFilterConfigOneofCase.KfConstVel)
+                {
+                    config.KfConstVel = new KFConstVelConfig();
+                }
+                config.KfConstVel.BandwidthHz = (float)e.NewValue;
             }
-            label_KF.Content = "KF: " + e.NewValue;
+            UpdateKfLabel();
         }
 
         private void OnStepsPerMMChanged(object sender, RoutedPropertyChangedEventArgs<double> e)

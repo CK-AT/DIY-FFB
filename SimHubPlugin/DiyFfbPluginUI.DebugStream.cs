@@ -234,16 +234,15 @@ namespace DiyFfb
                 switch (c.LoadCellFilterConfigCase)
                 {
                     case AxisConfig.LoadCellFilterConfigOneofCase.KfConstVel:
-                        filter = "kf_const_vel noise_scaling " + c.KfConstVel.NoiseScaling;
-                        break;
-                    case AxisConfig.LoadCellFilterConfigOneofCase.KfConstAccel:
-                        filter = "kf_const_accel noise_scaling " + c.KfConstAccel.NoiseScaling;
+                        filter = c.KfConstVel.BandwidthHz > 0f
+                            ? "kalman bandwidth " + c.KfConstVel.BandwidthHz.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + " Hz"
+                            : "kalman bandwidth default (10 Hz)";
                         break;
                     case AxisConfig.LoadCellFilterConfigOneofCase.FilterNone:
                         filter = "none";
                         break;
                     default:
-                        filter = "not set";
+                        filter = "not set (firmware: kalman default 10 Hz)";
                         break;
                 }
                 lines.Add("load cell filter " + filter + ", f_max_loadcell " + c.FMaxLoadcell + " N, inverted " + (c.BLoadcellInverted ? 1 : 0));

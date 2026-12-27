@@ -30,7 +30,7 @@ void ConfigManager::set_axis_config_defaults(void) {
     _axis_config.kinematic_parameters.contact_point_pos_max_abs = 900;
     _axis_config.f_max_loadcell = 200.0f * 9.81f;
     _axis_config.which_load_cell_filter_config = AxisConfig_kf_const_vel_tag;
-    _axis_config.load_cell_filter_config.kf_const_vel.noise_scaling = 128;
+    _axis_config.load_cell_filter_config.kf_const_vel.bandwidth_hz = 0.0f;  // = KalmanFilter default
     _axis_config.mm_per_rev = 5;
     _axis_config.steps_per_mm = 1000;
     _axis_config.store = false;

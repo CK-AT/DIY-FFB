@@ -54,13 +54,13 @@ message GatewayLogMessage {
 }
 
 message KFConstVelConfig {
-  // noise scaling (divided by 255 to get a factor between 0 and 1)
-  uint32 noise_scaling = 1;
-}
-
-message KFConstAccelConfig {
-  // noise scaling (divided by 255 to get a factor between 0 and 1)
-  uint32 noise_scaling = 1;
+  // 1 was noise_scaling (0..255 model noise factor; the filter speed then also
+  // depended on the boot noise estimate: ~2.7 Hz on a quiet axis, ~1.2 Hz on a
+  // noisy one, 25-80 ms delay). Replaced by bandwidth_hz, removed in 0.4.29.
+  reserved 1;
+  // Kalman filter natural frequency in Hz, the same on every axis; the gain peaks
+  // ~20 % near it and is down 3 dB at about twice. 0 = firmware default (10 Hz).
+  float bandwidth_hz = 2;
 }
 
 message DIYPedalKinematicConfig {
@@ -175,9 +175,11 @@ message AxisConfig {
   // load cell filter config
   oneof load_cell_filter_config {
     KFConstVelConfig kf_const_vel = 10;
-    KFConstAccelConfig kf_const_accel = 11;
     bool filter_none = 13;
   }
+  // 11 was kf_const_accel (constant-acceleration Kalman model, unused), removed in
+  // 0.4.29; a stored one decodes as "no filter set" and runs as kf_const_vel.
+  reserved 11;
   // used by the Simhub Plugin to store all required kinematic model parameters
   oneof kinematic_config {
     DIYPedalKinematicConfig diy_pedal = 12;

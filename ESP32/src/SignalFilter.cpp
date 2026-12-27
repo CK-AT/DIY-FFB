@@ -1,14 +1,6 @@
 #include "SignalFilter.h"
 
-// v = s / t
-// a = v/t
-// a = s / t^2
-// a = 300 / delta_t^2
-// adjust model noise here s = 0.5 * a * delta_t^2 --> a = 2 * s / delta_t^2
-// static const float KF_MODEL_NOISE_FORCE_ACCELERATION = ( 2.0f * 1000.0f / 0.05f/ 0.05f );
-static const float KF_MODEL_NOISE_FORCE_ACCELERATION = (8.0f * 4.0f / 0.1f / 0.1f);
-
-KalmanFilter::KalmanFilter(float variance_estimate) : _time_last_observation(micros()) {
+KalmanFilter::KalmanFilter(float variance_estimate) : _time_last_observation(micros()), _variance_estimate(variance_estimate) {
     // evolution matrix. Size is <Nstate,Nstate>
     _kalman.F = {(float)1.0, 0.0, 0.0, (float)1.0};
 
@@ -25,16 +17,24 @@ KalmanFilter::KalmanFilter(float variance_estimate) : _time_last_observation(mic
     _kalman.R = {variance_estimate};
 }
 
-float KalmanFilter::filtered_value(float observation, float command, uint8_t model_noise_scaling_u8) {
+// Model noise q (white-noise acceleration, (kg/s^2)^2) for the constant-velocity
+// model. In steady state this filter behaves like a 2nd-order low-pass with natural
+// frequency w = (q / R)^(1/4) (valid while w * dt << 1), gain peaking ~20 % near w
+// and -3 dB at about 2 w, so q = w^4 * R gives the same speed on every axis
+// whatever its noise level R. (Measured with debug streaming, 2026-12-27: the old
+// noise_scaling setting, q = scaling * 3200, ran at ~2.7 Hz on a quiet axis and
+// ~1.2 Hz on a noisy one with 25-80 ms delay; 20 Hz gives < 2 ms up to 5 Hz.)
+float KalmanFilter::model_noise(float bandwidth_hz) const {
+    const float w = 2.0f * (float)M_PI * effective_bandwidth_hz(bandwidth_hz);
+    const float w2 = w * w;
+    return w2 * w2 * _variance_estimate;
+}
+
+float KalmanFilter::filtered_value(float observation, float command, float bandwidth_hz) {
     // obtain time
     unsigned long current_time = micros();
     unsigned long elapsed_time = current_time - _time_last_observation;
-    float model_noise_scaling = model_noise_scaling_u8;
-    model_noise_scaling /= 255.0;
-
-    if (model_noise_scaling < 0.001) {
-        model_noise_scaling = 0.001;
-    }
+    const float q = model_noise(bandwidth_hz);
     if (elapsed_time < 1) {
         elapsed_time = 1;
     }
@@ -50,9 +50,8 @@ float KalmanFilter::filtered_value(float observation, float command, uint8_t mod
 
     _kalman.B = {1.0, 0.0};
 
-    float k_q_11 = model_noise_scaling * KF_MODEL_NOISE_FORCE_ACCELERATION * (float)0.5f * delta_t_pow3;
-    _kalman.Q = {model_noise_scaling * KF_MODEL_NOISE_FORCE_ACCELERATION * (float)0.25f * delta_t_pow4, k_q_11, k_q_11,
-            model_noise_scaling * KF_MODEL_NOISE_FORCE_ACCELERATION * delta_t_pow2};
+    float k_q_11 = q * (float)0.5f * delta_t_pow3;
+    _kalman.Q = {q * (float)0.25f * delta_t_pow4, k_q_11, k_q_11, q * delta_t_pow2};
 
     // APPLY KALMAN FILTER
     _kalman.update({observation}, {command});

@@ -148,15 +148,14 @@
                                 <Label Content="Filter Model:" FontSize="10" VerticalContentAlignment="Center" Padding="0,0,5,0"/>
                                 <ComboBox x:Name="KF_filter_order" SelectionChanged="KF_filter_order_changed"   Width="120" Height="10" FontSize="10" SelectedIndex="0" Margin="0,0,0,0" BorderThickness="0,0,0,0">
                                     <ComboBoxItem Content="KF const. vel."/>
-                                    <ComboBoxItem Content="KF const. accel."/>
                                     <ComboBoxItem Content="NONE"/>
                                 </ComboBox>
                             </StackPanel>
                             <StackPanel x:Name="sp_filter_slider" Width="400" Margin="0,5,0,0" >
-                                <StackPanel Width="400" Orientation="Vertical">
-                                    <Label Foreground="White" FontSize="10" FontFamily="Arial" Content="Loadcell Denoising Factor (slow to fast)" Padding="0,0,0,0"/>
-                                    <Label x:Name="label_KF" Foreground="White" FontSize="10" FontFamily="Arial" Content="KF:" Padding="0,0,0,0"/>
-                                    <Slider x:Name="Slider_KF" Style="{DynamicResource SliderStyle_single_H}" Grid.Row="1" Height="10" Maximum="255" ValueChanged="Slider_KF_ValueChanged" IsSnapToTickEnabled="True" Value="0" SmallChange="1" Margin="0,10,0,0"/>
+                                <StackPanel Width="400" Orientation="Vertical" ToolTip="Kalman filter speed as natural frequency, the same on every axis regardless of its noise level. Higher = less delay but more noise passes; the gain peaks about 20 % near this frequency and is down 3 dB at about twice. Measured: 20 Hz gives under 2 ms delay up to 5 Hz. Default 10 Hz. Firmware 0.4.29+; the axis log shows the active value.">
+                                    <Label Foreground="White" FontSize="10" FontFamily="Arial" Content="Kalman bandwidth (smooth to fast)" Padding="0,0,0,0"/>
+                                    <Label x:Name="label_KF" Foreground="White" FontSize="10" FontFamily="Arial" Content="Bandwidth:" Padding="0,0,0,0"/>
+                                    <Slider x:Name="Slider_KF" Style="{DynamicResource SliderStyle_single_H}" Grid.Row="1" Height="10" Minimum="1" Maximum="40" TickFrequency="0.5" ValueChanged="Slider_KF_ValueChanged" IsSnapToTickEnabled="True" Value="10" SmallChange="0.5" LargeChange="2" Margin="0,10,0,0"/>
                                 </StackPanel>
                             </StackPanel>
                         </StackPanel>

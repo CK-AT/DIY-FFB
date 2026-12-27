@@ -81,8 +81,6 @@ TaskHandle_t physics_task_handle;
 #include "SignalFilter.h"
 KalmanFilter *kalman_filter = nullptr;
 
-#include "SignalFilter_2nd_order.h"
-KalmanFilterSecondOrder *kalman_second_order = nullptr;
 
 /**********************************************************************************************/
 /*                                                                                            */
@@ -253,6 +251,25 @@ IAuxFunction *get_aux_function(const FunctionConfig *func_cfg) {
     return nullptr;
 }
 
+// One log line whenever the load cell filter setting changes (and once at boot).
+static void log_load_cell_filter(const AxisConfig *axis_cfg) {
+    if (!axis_cfg || !kalman_filter) return;
+    static pb_size_t last_tag = 0xFFFF;
+    static float last_bw = -1.0f;
+    const pb_size_t tag = axis_cfg->which_load_cell_filter_config;
+    const float bw = (tag == AxisConfig_kf_const_vel_tag) ? axis_cfg->load_cell_filter_config.kf_const_vel.bandwidth_hz : 0.0f;
+    if (tag == last_tag && bw == last_bw) return;
+    last_tag = tag;
+    last_bw = bw;
+    if (tag == AxisConfig_filter_none_tag) {
+        LogOutput::printf("Load cell filter: none");
+    } else {
+        LogOutput::printf("Load cell filter: Kalman %.1f Hz%s (R %.4f)", KalmanFilter::effective_bandwidth_hz(bw),
+                          tag != AxisConfig_kf_const_vel_tag ? ", default (no/unknown filter in config)" : (bw > 0.0f ? "" : ", default"),
+                          kalman_filter->variance_estimate());
+    }
+}
+
 IFunction *on_config_update(IFunction *active_function, const FunctionConfig *function_cfg) {
     const AxisConfig *axis_cfg = config_manager.get_axis_config();
     if (servo) {
@@ -262,6 +279,7 @@ IFunction *on_config_update(IFunction *active_function, const FunctionConfig *fu
         servo->set_cmd_filter(axis_cfg ? axis_cfg->servo_cmd_filter_01ms : 0);
     }
     apply_oscillation_guard_config(axis_cfg);
+    log_load_cell_filter(axis_cfg);
     sim.set_min_damping(axis_cfg ? max(axis_cfg->min_damping, 0.0f) : 0.0f);
     // 0 = default (150 mm/s, 300 ms), see Sim::set_transition_params.
     sim.set_transition_params(axis_cfg ? (float)axis_cfg->transition_v_max : 0.0f,
@@ -469,7 +487,7 @@ void setup() {
         // setup Kalman filter
         float var_est = load_cell->get_variance_estimate();
         kalman_filter = new KalmanFilter(var_est);
-        kalman_second_order = new KalmanFilterSecondOrder(var_est);
+        log_load_cell_filter(axis_cfg);
 
         if (!servo->setup(axis_cfg->steps_per_mm, axis_cfg->mm_per_rev)) {
             LogOutput::printf("Setup: Failed to initialize the servo (check power and connections)");
@@ -673,23 +691,18 @@ void physics_task_func(void *pv_parameters) {
             load_cell_reading *= -1.0;
         }
 
-        // Do the load_cell signal filtering
-        float filtered_reading = 0;
-
-        // const velocity model denoising filter
-        switch (axis_cfg->which_load_cell_filter_config) {
-            case AxisConfig_kf_const_vel_tag:
-                filtered_reading = kalman_filter->filtered_value(load_cell_reading, 0, axis_cfg->load_cell_filter_config.kf_const_vel.noise_scaling);
-                break;
-            case AxisConfig_kf_const_accel_tag:
-                filtered_reading =
-                    kalman_second_order->filtered_value(load_cell_reading, 0, axis_cfg->load_cell_filter_config.kf_const_accel.noise_scaling);
-                break;
-            case AxisConfig_filter_none_tag:
-                filtered_reading = load_cell_reading;
-                break;
-            default:
-                break;
+        // Load cell signal filtering: constant-velocity Kalman at the configured
+        // bandwidth, or none. Anything else (no filter set, or the removed
+        // kf_const_accel from an old stored config) runs as Kalman at the default
+        // bandwidth: it used to leave filtered_reading at 0, i.e. no force at all.
+        float filtered_reading;
+        if (axis_cfg->which_load_cell_filter_config == AxisConfig_filter_none_tag) {
+            filtered_reading = load_cell_reading;
+        } else {
+            const float bw = (axis_cfg->which_load_cell_filter_config == AxisConfig_kf_const_vel_tag)
+                                 ? axis_cfg->load_cell_filter_config.kf_const_vel.bandwidth_hz
+                                 : 0.0f;
+            filtered_reading = kalman_filter->filtered_value(load_cell_reading, 0, bw);
         }
 
         float f_load_cell = filtered_reading * 9.81;
@@ -792,11 +805,12 @@ void physics_task_func(void *pv_parameters) {
                                   (unsigned long)(ls.sum_rest / n), (unsigned long)ls.max_rest,
                                   (unsigned long)(ls.sum_total / n), (unsigned long)ls.max_total);
                 // second line: LogMessage.msg is limited to 140 characters
-                LogOutput::printf("Loop rest: us avg/max flt %lu/%lu sled %lu/%lu servo %lu/%lu tx %lu/%lu",
+                LogOutput::printf("Loop rest: us avg/max flt %lu/%lu sled %lu/%lu servo %lu/%lu tx %lu/%lu | lc rejected %lu",
                                   (unsigned long)(ls.sum_flt / n), (unsigned long)ls.max_flt,
                                   (unsigned long)(ls.sum_sled / n), (unsigned long)ls.max_sled,
                                   (unsigned long)(ls.sum_servo / n), (unsigned long)ls.max_servo,
-                                  (unsigned long)(ls.sum_tx / n), (unsigned long)ls.max_tx);
+                                  (unsigned long)(ls.sum_tx / n), (unsigned long)ls.max_tx,
+                                  (unsigned long)(load_cell ? load_cell->rejected_count() : 0));
                 ls = LoopStats{};
                 ls.window_start_us = now_us;
             }

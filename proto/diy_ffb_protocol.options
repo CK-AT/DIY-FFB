@@ -4,9 +4,7 @@ DIYPedalKinematicConfig.l_*                 int_size:IS_16
 GeneralKinematicConfig.pins                 type:FT_IGNORE
 GeneralKinematicConfig.bars                 type:FT_IGNORE
 
-KFConstVelConfig.noise_scaling              int_size:IS_8
 
-KFConstAccelConfig.noise_scaling            int_size:IS_8
 
 KinematicParameters.coeffs_force_factor_over_contact_point_pos       max_count:5 fixed_count:true
 KinematicParameters.coeffs_sled_pos_over_contact_point_pos           max_count:5 fixed_count:true

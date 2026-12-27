@@ -22,10 +22,10 @@ class LoadCellAds1256 {
         float _standard_deviation_estimate = 0.0;
         bool begin() const;
         float filter_reading(float raw) const;
-        mutable float _recent_samples[3] = {0.0f, 0.0f, 0.0f};
-        mutable uint8_t _recent_count = 0;
-        mutable uint8_t _recent_idx = 0;
-        mutable float _last_filtered = 0.0f;
+        mutable float _last_accepted = 0.0f;
+        mutable bool _have_accepted = false;
+        mutable uint8_t _held = 0;
+        mutable uint32_t _rejected = 0;
         mutable float _last_unfiltered = 0.0f;
 
     public:
@@ -45,8 +45,12 @@ class LoadCellAds1256 {
         float get_standard_deviation_estimate() const {
             return _standard_deviation_estimate;
         }
-        // Last reading before spike rejection and the median-of-3, zero point
-        // subtracted, not sign-corrected (Plan 32 debug stream "raw").
+        // Samples replaced by the plausibility gate since boot (see filter_reading).
+        uint32_t rejected_count() const {
+            return _rejected;
+        }
+        // Last reading before the plausibility gate, zero point subtracted, not
+        // sign-corrected (Plan 32 debug stream "raw").
         float last_unfiltered_kg() const {
             return _last_unfiltered;
         }

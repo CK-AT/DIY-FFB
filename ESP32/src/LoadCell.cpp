@@ -198,37 +198,26 @@ bool LoadCellAds1256::estimate_variance(uint32_t sample_count) {
     return true;
 }
 
+// Plausibility gate (0.4.29), replacing spike rejection + median-of-3. Debug
+// streaming (2026-12-27, ~80k samples on 2 axes, rest and fast pushes) showed no
+// outliers at all (largest 5.6 sigma, Gaussian tails), so the median only cost a
+// sample of delay; and the spike rejection was dead code (its result was always
+// overwritten by the median). What is left is a guard against physically
+// impossible readings (a corrupt SPI read, full scale): the fastest real change
+// seen was 0.62 kg per sample (646 kg/s), so a jump of more than k_max_jump_kg is
+// replaced by the last accepted value. At most k_max_hold samples in a row: a jump
+// that persists is real (e.g. after re-zeroing) and is accepted. No delay otherwise.
+static constexpr float k_max_jump_kg = 8.0f;
+static constexpr uint8_t k_max_hold = 3;
+
 float LoadCellAds1256::filter_reading(float raw) const {
-    // Spike rejection relative to last filtered sample
-    const float min_threshold = 0.5f;  // kg
-    float threshold = _standard_deviation_estimate * 4.0f;
-    if (threshold < min_threshold) threshold = min_threshold;
-    float candidate = raw;
-    float delta = candidate - _last_filtered;
-    if (fabsf(delta) > threshold) {
-        candidate = _last_filtered;
+    if (_have_accepted && fabsf(raw - _last_accepted) > k_max_jump_kg && _held < k_max_hold) {
+        _held++;
+        _rejected++;
+        return _last_accepted;
     }
-
-    // Median-of-3 prefilter
-    _recent_samples[_recent_idx] = raw;
-    _recent_idx = (_recent_idx + 1) % 3;
-    if (_recent_count < 3) _recent_count++;
-
-    float a = _recent_samples[0];
-    float b = _recent_samples[1];
-    float c = _recent_samples[2];
-    float median = candidate;
-    if (_recent_count == 1) {
-        median = a;
-    } else if (_recent_count == 2) {
-        median = (a + b) * 0.5f;
-    } else {
-        // median of 3
-        if ((a > b) != (a > c)) median = a;
-        else if ((b > a) != (b > c)) median = b;
-        else median = c;
-    }
-
-    _last_filtered = median;
-    return median;
+    _held = 0;
+    _have_accepted = true;
+    _last_accepted = raw;
+    return raw;
 }
