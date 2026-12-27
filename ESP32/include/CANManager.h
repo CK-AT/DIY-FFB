@@ -104,6 +104,7 @@ class CANManager : public ICommChannel {
         void take_bus_stats(BusStatsReport &out);
         bool get_force(AxisID axis_id, float &f_contact_point) override;
         bool get_position(AxisID axis_id, float &x_contact_point) override;
+        bool pop_position(AxisID axis_id, float &x_contact_point, uint8_t &left) override;
         bool get_position_limits(AxisID axis_id, float &x_contact_point_min, float &x_contact_point_max) override;
         bool get_function_id(AxisID axis_id, FunctionID &function_id) override;
         bool is_online(AxisID axis_id) override;
@@ -188,6 +189,15 @@ class CANManager : public ICommChannel {
             switch_bus_state(micros(), new_state);
         }
         AxisState axis_states[MessageTools::MAX_AXES_COUNT] = {};
+        // Every received F&P position, per axis (a linked secondary axis consumes
+        // one per loop, see Main.cpp); oldest dropped when full.
+        struct PositionFifo {
+            float x[4];
+            uint8_t head;
+            uint8_t count;
+        };
+        PositionFifo pos_fifo[MessageTools::MAX_AXES_COUNT] = {};
+        portMUX_TYPE _pos_fifo_mux = portMUX_INITIALIZER_UNLOCKED;
         uint8_t isotp_rx_buff[ISOTP_BUFFER_SIZE];
         uint32_t isotp_rx_size;
         uint32_t tx_err_cnt = 0;

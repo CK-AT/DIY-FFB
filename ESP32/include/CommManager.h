@@ -51,6 +51,7 @@ class CommManager {
         bool update_function_id(FunctionID function_id);
         bool get_force(AxisID axis_id, float &f_contact_point);
         bool update_force(float &f_contact_point);
+        bool pop_position(AxisID axis_id, float &x_contact_point, uint8_t &left);
         bool get_position(AxisID axis_id, float &x_contact_point);
         bool get_position_limits(AxisID axis_id, float &x_contact_point_min, float &x_contact_point_max);
         bool get_function_id(AxisID axis_id, FunctionID &function_id);

@@ -969,6 +969,15 @@ namespace DiyFfb
             config.ServoContinuousSteps = ContinuousSteps_check.IsChecked == true;
         }
 
+        // Axis-level only. Shown in ms, stored in us (AxisConfig.linked_lookahead_us), 0 = off.
+        private void LinkedLookahead_TextChanged(object sender, TextChangedEventArgs e)
+        {
+            if (config == null || _suppressTransitionUi) return;
+            if (_editingMode != AxisEditingMode.AxisBase) return;
+            if (!TryParseFloat(TextLinkedLookahead.Text, out float ms)) return;
+            config.LinkedLookaheadUs = (uint)Math.Round(Math.Min(Math.Max(ms, 0f), 20f) * 1000f);
+        }
+
         private void Transition_LostFocus(object sender, RoutedEventArgs e)
         {
             if (config == null) return;
@@ -988,6 +997,11 @@ namespace DiyFfb
                 bool editable = _editingMode == AxisEditingMode.AxisBase;
                 TextTransitionVMax.IsEnabled = editable;
                 TextTransitionRampMs.IsEnabled = editable;
+                if (TextLinkedLookahead != null)
+                {
+                    TextLinkedLookahead.Text = (config.LinkedLookaheadUs / 1000.0).ToString("0.0", CultureInfo.CurrentCulture);
+                    TextLinkedLookahead.IsEnabled = editable;
+                }
                 if (ContinuousSteps_check != null)
                 {
                     ContinuousSteps_check.IsChecked = config.ServoContinuousSteps;

@@ -20,6 +20,15 @@ class ICommChannel {
         virtual bool get_force(AxisID axis_id, float &f_contact_point) = 0;
         virtual bool update_force(float &f_contact_point) = 0;
         virtual bool get_position(AxisID axis_id, float &x_contact_point) = 0;
+        // Oldest not yet consumed position received from axis_id (every received
+        // F&P frame is queued, get_position() only sees the newest); left = how
+        // many are still queued after this one. Channels without a queue: false.
+        virtual bool pop_position(AxisID axis_id, float &x_contact_point, uint8_t &left) {
+            (void)axis_id;
+            (void)x_contact_point;
+            left = 0;
+            return false;
+        }
         virtual bool get_position_limits(AxisID axis_id, float &x_contact_point_min, float &x_contact_point_max) = 0;
         virtual bool is_online(AxisID axis_id) = 0;
         virtual bool is_gateway_online(void) = 0;

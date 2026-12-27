@@ -658,6 +658,34 @@ void physics_task_func(void *pv_parameters) {
     // average, so burst mode keeps sending at the end of the iteration.
     static float deferred_x_sled = 0.0f;
     static bool deferred_move_valid = false;
+    // Linked secondary axis (position fetched from the primary over CAN), continuous
+    // step mode: the primary sends one F&P frame per loop, but the two loops run on
+    // separate ADC clocks and the frame's send time varies with the primary's loop
+    // runtime, so a loop finds 0, 1 or 2 new frames (recording 2026-12-27, axis 1:
+    // ~4 % each). Using only the newest gave 0 / 2x steps, which the continuous
+    // generator passes on as speed stutter; a one-sample extrapolation (0.4.41) made
+    // it worse whenever a missing frame followed a double one. Jitter buffer
+    // instead: every frame is queued (CANManager::pop_position), one is consumed
+    // per loop, at most one stays in reserve (older ones dropped: clock drift), and
+    // only an empty queue is bridged with the averaged step (<= 3 loops in a row).
+    // Costs about half a sample of latency on the secondary.
+    static bool sec_valid = false;
+    static float sec_out = 0.0f;
+    static float sec_step = 0.0f;
+    static uint8_t sec_bridged = 0;
+    static uint32_t sec_extrapolated = 0;
+    static uint32_t sec_dropped = 0;
+    // Linked secondary lookahead (AxisConfig.linked_lookahead_us): the coupled
+    // pedal loop (primary sim -> CAN -> secondary servo, drive filter -> foot ->
+    // load cell -> CAN -> primary) runs with roughly 6-8 ms of delay, so the
+    // secondary yields late and the foot on it pushes back. The servo command is
+    // led by speed x lookahead; speed = change over the last 4 samples. Only the
+    // servo target is led: the axis' own force conversion and broadcast keep the
+    // received position.
+    static float sec_hist[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    static uint8_t sec_hist_i = 0;
+    static uint8_t sec_hist_n = 0;
+    float sec_lead = 0.0f;
     // Runtime of the previous iteration (t_loop0 -> t_loop_end, the same span as
     // LoopStats "tot"): the debug stream's loop_us byte (Plan 32 §2.3).
     uint32_t prev_loop_us = 0;
@@ -683,6 +711,7 @@ void physics_task_func(void *pv_parameters) {
             continue;
         }
         const uint32_t t_loop0 = micros();
+        sec_lead = 0.0f;  // set again below only on a linked secondary with lookahead
 
         // print the execution time averaged over multiple cycles
         static CycleTimer timer_pu("PU cycle time");
@@ -753,6 +782,46 @@ void physics_task_func(void *pv_parameters) {
             }
 
             comm_manager.calc_final_position(sim.get_x(), x_contact_point);
+
+            const PositionMode pmode = config_manager.get_position_mode();
+            const bool secondary = (pmode == POSITION_MODE_FETCH_PRIMARY || pmode == POSITION_MODE_FETCH_PRIMARY_MIRRORED);
+            sec_lead = 0.0f;
+            if (secondary && axis_cfg->servo_continuous_steps) {
+                const AxisID primary = config_manager.get_primary_axis_for_fetch();
+                float xp = 0.0f;
+                uint8_t left = 0;
+                bool got = comm_manager.pop_position(primary, xp, left);
+                while (got && left > 1) {  // more than one in reserve: drop the older
+                    got = comm_manager.pop_position(primary, xp, left);
+                    sec_dropped++;
+                }
+                if (got) {
+                    const float xf = (pmode == POSITION_MODE_FETCH_PRIMARY_MIRRORED) ? config_manager.get_x_contact_point_center_2x() - xp : xp;
+                    if (sec_valid) sec_step = 0.75f * sec_step + 0.25f * (xf - sec_out);
+                    sec_out = xf;
+                    sec_valid = true;
+                    sec_bridged = 0;
+                } else if (sec_valid && sec_bridged < 3) {
+                    sec_out += sec_step;  // queue empty: carry the motion on
+                    sec_bridged++;
+                    sec_extrapolated++;
+                }
+                if (sec_valid) x_contact_point = sec_out;
+            } else {
+                sec_valid = false;
+            }
+            if (secondary) {
+                const float oldest = sec_hist[sec_hist_i];  // written 4 loops ago
+                sec_hist[sec_hist_i] = x_contact_point;
+                sec_hist_i = (sec_hist_i + 1) & 3;
+                if (sec_hist_n < 4) sec_hist_n++;
+                if (axis_cfg->linked_lookahead_us > 0 && sec_hist_n >= 4) {
+                    const float v_per_sample = (x_contact_point - oldest) * 0.25f;
+                    sec_lead = v_per_sample * ((float)axis_cfg->linked_lookahead_us / 960.0f);  // 960 us per sample
+                }
+            } else {
+                sec_hist_n = 0;
+            }
         }
         const uint32_t t_loop_phys = micros();
 
@@ -764,7 +833,7 @@ void physics_task_func(void *pv_parameters) {
         // calc_input_force_sum. Cached on ConfigManager at config-update time.
         // send_force_and_position broadcasts the un-vibrated x_contact_point.
         float vib_sign = config_manager.is_subtractive_axis() ? -1.0f : 1.0f;
-        float x_contact_servo = x_contact_point + vib_sign * sim.get_x_vib();
+        float x_contact_servo = x_contact_point + vib_sign * sim.get_x_vib() + sec_lead;
 
         x_sled = config_manager.calc_sled_position(x_contact_servo);
 
@@ -836,13 +905,14 @@ void physics_task_func(void *pv_parameters) {
                                   (unsigned long)(ls.sum_rest / n), (unsigned long)ls.max_rest,
                                   (unsigned long)(ls.sum_total / n), (unsigned long)ls.max_total);
                 // second line: LogMessage.msg is limited to 140 characters
-                LogOutput::printf("Loop rest: us avg/max flt %lu/%lu sled %lu/%lu servo %lu/%lu tx %lu/%lu | lc rej %lu | >5ms %lu, max @%lus up",
+                LogOutput::printf("Loop rest: us avg/max flt %lu/%lu sled %lu/%lu servo %lu/%lu tx %lu/%lu | lc rej %lu | >5ms %lu, max @%lus up | x bridged %lu drop %lu",
                                   (unsigned long)(ls.sum_flt / n), (unsigned long)ls.max_flt,
                                   (unsigned long)(ls.sum_sled / n), (unsigned long)ls.max_sled,
                                   (unsigned long)(ls.sum_servo / n), (unsigned long)ls.max_servo,
                                   (unsigned long)(ls.sum_tx / n), (unsigned long)ls.max_tx,
                                   (unsigned long)(load_cell ? load_cell->rejected_count() : 0), (unsigned long)ls.long_loops,
-                                  (unsigned long)(ls.max_total_at_us / 1000000));
+                                  (unsigned long)(ls.max_total_at_us / 1000000), (unsigned long)sec_extrapolated,
+                                  (unsigned long)sec_dropped);
                 {
                     int32_t drift = 0, drift_ref = 0, drift_max = 0;
                     uint32_t drift_checks = 0;

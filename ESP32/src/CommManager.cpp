@@ -1400,6 +1400,12 @@ bool CommManager::get_position(AxisID axis_id, float &x_contact_point) {
     return active_intercom_channel->get_position(axis_id, x_contact_point);
 }
 
+bool CommManager::pop_position(AxisID axis_id, float &x_contact_point, uint8_t &left) {
+    left = 0;
+    if (!active_intercom_channel) return false;
+    return active_intercom_channel->pop_position(axis_id, x_contact_point, left);
+}
+
 bool CommManager::get_position_limits(AxisID axis_id, float &x_contact_point_min, float &x_contact_point_max) {
     if (!active_intercom_channel) return false;
     return active_intercom_channel->get_position_limits(axis_id, x_contact_point_min, x_contact_point_max);

@@ -214,6 +214,10 @@ message AxisConfig {
   // the max pulse rate (default); true = the step generator keeps running and each
   // sample's steps are spread evenly over the sample period. 0.4.31+
   bool servo_continuous_steps = 24;
+  // Linked secondary axis (position taken from a primary): servo command led by
+  // the primary's speed x this time, to make up for the coupling delay (CAN,
+  // drive filter). 0 = off. 0.4.43+
+  uint32 linked_lookahead_us = 25;
 }
 
 enum ControllerAxis {

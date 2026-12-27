@@ -239,6 +239,23 @@ bool CANManager::get_position(AxisID axis_id, float &x_contact_point) {
     return false;
 }
 
+bool CANManager::pop_position(AxisID axis_id, float &x_contact_point, uint8_t &left) {
+    left = 0;
+    if (!MessageTools::check_axis_id(axis_id)) return false;
+    PositionFifo &q = pos_fifo[MessageTools::axis_index_from_id(axis_id)];
+    bool got = false;
+    portENTER_CRITICAL(&_pos_fifo_mux);
+    if (q.count > 0) {
+        x_contact_point = q.x[q.head];
+        q.head = (q.head + 1) & 3;
+        q.count--;
+        got = true;
+    }
+    left = q.count;
+    portEXIT_CRITICAL(&_pos_fifo_mux);
+    return got;
+}
+
 bool CANManager::get_position_limits(AxisID axis_id, float &x_contact_point_min, float &x_contact_point_max) {
     if (!MessageTools::check_axis_id(axis_id)) return false;
     uint8_t axis_idx = MessageTools::axis_index_from_id(axis_id);
@@ -361,6 +378,15 @@ bool CANManager::try_process_high_prio_axis_frame(CanFrame &rx_frame, uint32_t n
             case AxisFrameTypesHS::FORCE_AND_POSITION:
                 if (axis_idx < MessageTools::MAX_AXES_COUNT) {
                     memcpy(&(axis_states[axis_idx].force_and_position), rx_frame.data, sizeof(ForceAndPosition));
+                    PositionFifo &q = pos_fifo[axis_idx];
+                    portENTER_CRITICAL(&_pos_fifo_mux);
+                    if (q.count == 4) {  // full: drop the oldest
+                        q.head = (q.head + 1) & 3;
+                        q.count--;
+                    }
+                    q.x[(q.head + q.count) & 3] = axis_states[axis_idx].force_and_position.x_contact_point;
+                    q.count++;
+                    portEXIT_CRITICAL(&_pos_fifo_mux);
                 }
                 // Plan 32: the streaming axis's F&P also feeds the debug relay.
                 if (axis_idx == _debug_axis && _debug_sink) {

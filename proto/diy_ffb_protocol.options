@@ -18,6 +18,7 @@ AxisConfig.physics_iterations_per_sample    int_size:IS_16
 AxisConfig.transition_v_max                 int_size:IS_16
 AxisConfig.transition_ramp_ms               int_size:IS_16
 AxisConfig.servo_cmd_filter_01ms            int_size:IS_16
+AxisConfig.linked_lookahead_us              int_size:IS_16
 AxisConfig.OscillationGuard.hold_time_ms    int_size:IS_16
 AxisConfig.OscillationGuard.ramp_time_ms    int_size:IS_16
 AxisConfig.OscillationGuard.required_hits   int_size:IS_8
