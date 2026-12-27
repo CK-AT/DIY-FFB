@@ -259,6 +259,7 @@ IFunction *on_config_update(IFunction *active_function, const FunctionConfig *fu
         servo->pause(1000);
         servo->set_reversed(axis_cfg->b_motor_inverted);
         servo->set_homing_direction(to_homing_direction(axis_cfg));
+        servo->set_cmd_filter(axis_cfg ? axis_cfg->servo_cmd_filter_01ms : 0);
     }
     apply_oscillation_guard_config(axis_cfg);
     sim.set_min_damping(axis_cfg ? max(axis_cfg->min_damping, 0.0f) : 0.0f);
@@ -451,6 +452,9 @@ void setup() {
                             ISV57_DEPIN, false);
         servo->set_reversed(axis_cfg->b_motor_inverted);
         servo->set_homing_direction(to_homing_direction(axis_cfg));
+        // the stored config was applied in config_manager.init() above, before the
+        // servo existed, so apply the servo-side settings here as well
+        servo->set_cmd_filter(axis_cfg->servo_cmd_filter_01ms);
         // disable servo to reduce noise floor for load cell calibration (might be enabled after a restart)
         servo->disable();
         delay(100);

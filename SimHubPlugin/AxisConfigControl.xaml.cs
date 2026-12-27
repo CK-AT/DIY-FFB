@@ -935,6 +935,17 @@ namespace DiyFfb
             }
         }
 
+        // Axis-level only. Shown in ms, stored in 0.1 ms (A6 C01.22). 0 in the config
+        // = firmware default 5.0 ms, so the smallest value the UI writes is 0.1 ms.
+        private const uint ServoCmdFilterDefault01Ms = 50;
+        private void ServoCmdFilter_TextChanged(object sender, TextChangedEventArgs e)
+        {
+            if (config == null || _suppressTransitionUi) return;
+            if (_editingMode != AxisEditingMode.AxisBase) return;
+            if (!TryParseFloat(TextServoCmdFilter.Text, out float ms)) return;
+            config.ServoCmdFilter01Ms = Math.Max(1u, (uint)Math.Round(Math.Min(Math.Max(ms, 0f), 100f) * 10f));
+        }
+
         private void Transition_LostFocus(object sender, RoutedEventArgs e)
         {
             if (config == null) return;
@@ -954,6 +965,12 @@ namespace DiyFfb
                 bool editable = _editingMode == AxisEditingMode.AxisBase;
                 TextTransitionVMax.IsEnabled = editable;
                 TextTransitionRampMs.IsEnabled = editable;
+                if (TextServoCmdFilter != null)
+                {
+                    uint filter01Ms = config.ServoCmdFilter01Ms != 0 ? config.ServoCmdFilter01Ms : ServoCmdFilterDefault01Ms;
+                    TextServoCmdFilter.Text = (filter01Ms / 10.0).ToString("0.0", CultureInfo.CurrentCulture);
+                    TextServoCmdFilter.IsEnabled = editable;
+                }
             }
             finally
             {

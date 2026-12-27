@@ -202,6 +202,12 @@ message AxisConfig {
   // (150 mm/s, 300 ms).
   uint32 transition_v_max = 20;  // mm/s
   uint32 transition_ramp_ms = 21;
+  // 22 was servo_spread_pulses (0.4.22-0.4.26): spreading the step pulses over the
+  // sample period made the axis erratic (5-10x more 5-120 Hz vibration), removed.
+  reserved 22;
+  // Drive position reference low-pass filter (A6 C01.22) in 0.1 ms. 0 = firmware
+  // default 5.0 ms (the value used before 0.4.25); 1 = 0.1 ms, practically off. 0.4.26+
+  uint32 servo_cmd_filter_01ms = 23;
 }
 
 enum ControllerAxis {

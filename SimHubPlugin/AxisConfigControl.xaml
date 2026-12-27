@@ -120,6 +120,10 @@
                                         <ComboBoxItem Content="Close to Servo" />
                                     </ComboBox>
                                 </StackPanel>
+                                <StackPanel Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="16,0,0,0">
+                                    <Label Content="Servo cmd filter (ms):" Height="20" Padding="0,0,5,0" VerticalContentAlignment="Center" FontFamily="Arial" FontSize="10" ToolTip="Position reference low-pass filter in the servo drive (A6 C01.22), in ms with 0.1 ms steps, default 5.0 ms (the value used before firmware 0.4.25); minimum 0.1 ms, practically off. Smooths the step command but adds about this much delay. The drive accepts changes only while stopped; if it refuses, the value applies at the next restart. Axis-level setting."/>
+                                    <TextBox x:Name="TextServoCmdFilter" Width="50" Height="20" FontSize="10" FontFamily="Arial" BorderThickness="0,0,0,0" Background="#00252525" Foreground="White" VerticalContentAlignment="Center" HorizontalContentAlignment="Center" TextChanged="ServoCmdFilter_TextChanged" LostFocus="Transition_LostFocus" ToolTip="Position reference low-pass filter in the servo drive (A6 C01.22), in ms with 0.1 ms steps, default 5.0 ms (the value used before firmware 0.4.25); minimum 0.1 ms, practically off. Smooths the step command but adds about this much delay. The drive accepts changes only while stopped; if it refuses, the value applies at the next restart. Axis-level setting."/>
+                                </StackPanel>
                             </StackPanel>
                             <StackPanel Width="400" Height="40">
                                 <Label x:Name="label_physics_oversampling" Foreground="White" FontSize="10" FontFamily="Arial" Content="Physics Oversampling:" Height="12" Padding="0,0,0,0" Margin="0,0,131,8"/>

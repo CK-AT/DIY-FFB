@@ -181,9 +181,24 @@ void FastNonAccelStepper::move_to_verbose(long target_pos, bool blocking) {
 }
 
 long FastNonAccelStepper::get_current_position() const {
+    // The hardware counter resets to 0 at +-PCNT_MIN_MAX_THRESHOLD and the ISR then
+    // bumps _overflow_count. Reading the counter and the overflow count separately
+    // could pair a freshly reset counter with the old overflow count (or the other
+    // way round): a one-read error of 32767 steps, and move_to() would command that
+    // as a full-speed move until the next loop corrected it. Read the overflow count
+    // before and after the counter and retry if the ISR ran in between. The ISR is
+    // allocated on the core that constructed us (setup(), core 1), the same core as
+    // the physics task, so a pending wrap interrupt is taken as soon as interrupts
+    // are enabled again, i.e. before the second read.
+    int overflow_before;
+    int overflow_after;
     int16_t pulse_count = 0;
-    pcnt_get_counter_value(PCNT_UNIT_0, &pulse_count);
-    return ((long)_overflow_count * (long)PCNT_MIN_MAX_THRESHOLD) + (long)pulse_count - _zero_position_i32;
+    do {
+        overflow_before = _overflow_count;
+        pcnt_get_counter_value(PCNT_UNIT_0, &pulse_count);
+        overflow_after = _overflow_count;
+    } while (overflow_before != overflow_after);
+    return ((long)overflow_after * (long)PCNT_MIN_MAX_THRESHOLD) + (long)pulse_count - _zero_position_i32;
 }
 
 void FastNonAccelStepper::init_mcpwm() {

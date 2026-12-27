@@ -57,7 +57,32 @@ static const char* get_fault_description(uint16_t code, bool* resettable) {
     return nullptr;
 }
 
+// Writes C01.22 if the wanted value changed and logs the filter setting,
+// reading C01.22/C01.23 back from the drive. Runs in setup() and the servo task.
+void A6Servo::apply_servo_cfg(void) {
+    _servo_cfg_pending = false;
+    // config 0 = default 5.0 ms; 1..n = 0.1 ms steps (0.1 ms is practically off)
+    const uint16_t wanted = _cmd_filter_wanted ? _cmd_filter_wanted : 50;
+    bool write_failed = false;
+    if (wanted != _cmd_filter_applied) {
+        if (write_hold_register<uint16_t>(0x0122, wanted) == Modbus::Error::SUCCESS) {
+            _cmd_filter_applied = wanted;
+        } else {
+            write_failed = true;
+        }
+    }
+    uint16_t c01_22 = 0xFFFF, c01_23 = 0xFFFF;
+    read_hold_register<uint16_t>(0x0122, c01_22);
+    read_hold_register<uint16_t>(0x0123, c01_23);
+    LogOutput::printf("A6Servo: cmd filter %u.%u ms%s (drive C01.22=%u C01.23=%u)", (unsigned)(wanted / 10), (unsigned)(wanted % 10),
+                      write_failed ? " REFUSED (applies after restart)" : "", (unsigned)c01_22,
+                      (unsigned)c01_23);
+}
+
 void A6Servo::periodic_task_func(void) {
+    if (_servo_cfg_pending) {
+        apply_servo_cfg();
+    }
     if (ti_pause_end && (esp_timer_get_time() > ti_pause_end)) {
         ti_pause_end = 0;
         resume();
@@ -148,7 +173,11 @@ bool A6Servo::setup(uint32_t steps_per_mm, uint32_t mm_per_rev, bool autohome, H
     }
     disable();
     delay(100);
-    write_hold_register<uint32_t>(0x0122, 50);                         // 5.0ms LPF on position input
+    // C01.22 position reference low-pass filter time constant A (U16, 0.1 ms, "At
+    // stop"): written here while the drive is disabled. Configurable since 0.4.25;
+    // config 0 = the long-standing default of 5.0 ms (the old 32-bit write of 50
+    // did set C01.22 = 50: setting it to 0 in 0.4.25 made the axes audibly rougher).
+    apply_servo_cfg();
     write_hold_register<uint32_t>(0x0304, steps_per_mm * mm_per_rev);  // gear ratio denominator (steps_per_rev)
     write_hold_register<uint32_t>(0x0306, 131072);                     // gear ratio numerator (encoder counts per rev)
     write_hold_register<uint16_t>(0x0607, 2);                          // limit active after homing

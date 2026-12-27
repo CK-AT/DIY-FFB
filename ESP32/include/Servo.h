@@ -34,6 +34,11 @@ class Servo {
         virtual void set_homing_direction(HomingDirection homing_dir) {
             (void)homing_dir;
         }
+        // AxisConfig.servo_cmd_filter_01ms: drive position reference low-pass filter
+        // time constant in 0.1 ms (0 = off). Applied asynchronously by the servo.
+        virtual void set_cmd_filter(uint16_t tenth_ms) {
+            (void)tenth_ms;
+        }
         State get_state(void) {
             return _state;
         }

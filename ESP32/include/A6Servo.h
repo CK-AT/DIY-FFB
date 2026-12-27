@@ -26,6 +26,15 @@ class A6Servo : public Servo {
         void set_homing_direction(HomingDirection homing_dir) override {
             _homing_direction = homing_dir;
         }
+        // Called from the physics task (config update): only records the value. The
+        // Modbus write blocks for milliseconds, so it happens in setup() or in the
+        // servo task (periodic_task_func), never in the physics loop.
+        void set_cmd_filter(uint16_t tenth_ms) override {
+            if (tenth_ms != _cmd_filter_wanted) {
+                _cmd_filter_wanted = tenth_ms;
+                _servo_cfg_pending = true;
+            }
+        }
         float get_min_pos(void) {
             return 0.0;
         }
@@ -103,6 +112,11 @@ class A6Servo : public Servo {
         float _spd_locked_in = 6000.0;
         float _trq_open_loop = 10.0;
         float _spd_open_loop = 200.0;
+        // AxisConfig.servo_cmd_filter_01ms (C01.22, 0.1 ms)
+        volatile uint16_t _cmd_filter_wanted = 0;
+        uint16_t _cmd_filter_applied = 0xFFFF;  // unknown until written
+        volatile bool _servo_cfg_pending = false;
+        void apply_servo_cfg(void);
         bool _reverse_motion = false;
         HomingDirection _homing_direction = HomingDirection::Negative;
         uint16_t _last_fault_code = 0;
