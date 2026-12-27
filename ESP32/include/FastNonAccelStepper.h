@@ -136,6 +136,7 @@ class FastNonAccelStepper {
         uint32_t _pwm_freq = 0;               ///< Frequency the MCPWM timer is set to.
         int8_t _run_dir = 0;                  ///< Continuous mode: direction DIR is set for (0 = unknown).
         bool _reversing = false;              ///< Continuous mode: stop requested for a direction change.
+        int8_t _dir_out = -1;                 ///< Level last written to DIR (-1 = unknown).
         uint32_t _timer_hz = 0;               ///< MCPWM timer clock (derived at init from peak and max speed).
         volatile int64_t _stop_time_us = 0;   ///< When the last stop was requested (force_stop()).
         long _stall_last_pos = 0;             ///< Continuous mode stall detector
@@ -166,6 +167,8 @@ class FastNonAccelStepper {
         void set_update_on_tez(bool on_tez);
         void wait_period_done();
         void arm_control_counter(int8_t dir, int16_t steps);
+        void arm_limits(int16_t high_limit, int16_t low_limit, int wraps);
+        bool set_dir(bool forward);
         void stream_to(long target_pos);
 
         /**

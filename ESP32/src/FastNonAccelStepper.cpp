@@ -3,8 +3,12 @@
 #include <driver/mcpwm.h>
 #include <driver/pcnt.h>
 #include <esp_timer.h>
+#include <hal/gpio_ll.h>
 #include <hal/mcpwm_ll.h>
+#include <hal/pcnt_ll.h>
+#include <soc/gpio_struct.h>
 #include <soc/mcpwm_struct.h>
+#include <soc/pcnt_struct.h>
 
 #include "LogOutput.h"
 
@@ -137,33 +141,23 @@ void FastNonAccelStepper::move(long steps_to_move, bool blocking) {
         // 2) define upper limit for control pcnt
         // 3) define lower limit for control pcnt
         if (steps_to_move > 0) {
-            digitalWrite(_dir_pin, _dir_level_forward_b);
+            set_dir(true);  // writes DIR (+ setup time) only when it changes
             high_limit = limit_i16;  // absPositionChange - 1;
             low_limit = -MCPWM_PCNT_MAX_ALLOWED_MOVEMENT_IN_OPPOSITE_DIR_TILL_STOP;
-            _overflow_count_control = numb_wraps;
         } else {
-            digitalWrite(_dir_pin, _dir_level_backward_b);
+            set_dir(false);
             high_limit = MCPWM_PCNT_MAX_ALLOWED_MOVEMENT_IN_OPPOSITE_DIR_TILL_STOP;
             low_limit = -limit_i16;  //-(absPositionChange - 1);
-            _overflow_count_control = numb_wraps;
         }
 
         // parameterize control pcnt
-        pcnt_counter_pause(PCNT_UNIT_1);
-        pcnt_counter_clear(PCNT_UNIT_1);
-        pcnt_set_event_value(PCNT_UNIT_1, PCNT_EVT_H_LIM, high_limit);
-        pcnt_set_event_value(PCNT_UNIT_1, PCNT_EVT_L_LIM, low_limit);
-        pcnt_event_enable(PCNT_UNIT_1, PCNT_EVT_H_LIM);
-        pcnt_event_enable(PCNT_UNIT_1, PCNT_EVT_L_LIM);
-        pcnt_counter_clear(PCNT_UNIT_1);
-        pcnt_counter_resume(PCNT_UNIT_1);
+        arm_limits(high_limit, low_limit, numb_wraps);
 
         // Serial.printf("Hlim: %d,    LLim: %d,    wraps: %d\n", high_limit, low_limit, numb_wraps);
 
-        // start mcpwm
-        delayMicroseconds(5);
+        // start mcpwm (the DIR setup wait is in set_dir(), only after a change)
         _is_running = true;
-        mcpwm_start(MCPWM_UNIT_0, MCPWM_TIMER_0);
+        mcpwm_ll_timer_set_start_stop_command(&MCPWM0, 0, MCPWM_TIMER_START_NO_STOP);
 
         if (blocking) {
             while (is_running()) {
@@ -234,23 +228,37 @@ void FastNonAccelStepper::set_pwm_frequency_on_tez(uint32_t freq) {
     _pwm_freq = freq;
 }
 
-// Control counter: stop the generator after `steps` more pulses in `dir` (and
-// after a few in the opposite direction, as in move()). Re-armed while running.
+// Control counter (PCNT unit 1): stop the generator after the given number of
+// pulses. Register access instead of the legacy driver (7 calls with a spinlock
+// each). The new limits are only loaded by a counter reset, so the clear comes
+// after setting them.
+void FastNonAccelStepper::arm_limits(int16_t high_limit, int16_t low_limit, int wraps) {
+    _overflow_count_control = wraps;
+    pcnt_ll_stop_count(&PCNT, 1);
+    pcnt_ll_set_high_limit_value(&PCNT, 1, high_limit);
+    pcnt_ll_set_low_limit_value(&PCNT, 1, low_limit);
+    pcnt_ll_enable_high_limit_event(&PCNT, 1, true);
+    pcnt_ll_enable_low_limit_event(&PCNT, 1, true);
+    pcnt_ll_clear_count(&PCNT, 1);
+    pcnt_ll_start_count(&PCNT, 1);
+}
+
 void FastNonAccelStepper::arm_control_counter(int8_t dir, int16_t steps) {
     const int16_t high_limit = dir > 0 ? steps : (int16_t)MCPWM_PCNT_MAX_ALLOWED_MOVEMENT_IN_OPPOSITE_DIR_TILL_STOP;
     const int16_t low_limit = dir > 0 ? (int16_t)-MCPWM_PCNT_MAX_ALLOWED_MOVEMENT_IN_OPPOSITE_DIR_TILL_STOP : (int16_t)-steps;
-    _overflow_count_control = 0;
-    // Same order as move(): the new limits are only loaded by a counter reset, so
-    // the clear must come AFTER setting them (0.4.31-0.4.38 cleared only before:
-    // every sample ran with the previous sample's stop limits).
-    pcnt_counter_pause(PCNT_UNIT_1);
-    pcnt_counter_clear(PCNT_UNIT_1);
-    pcnt_set_event_value(PCNT_UNIT_1, PCNT_EVT_H_LIM, high_limit);
-    pcnt_set_event_value(PCNT_UNIT_1, PCNT_EVT_L_LIM, low_limit);
-    pcnt_event_enable(PCNT_UNIT_1, PCNT_EVT_H_LIM);
-    pcnt_event_enable(PCNT_UNIT_1, PCNT_EVT_L_LIM);
-    pcnt_counter_clear(PCNT_UNIT_1);
-    pcnt_counter_resume(PCNT_UNIT_1);
+    arm_limits(high_limit, low_limit, 0);
+}
+
+// DIR output: written only when the level changes, then the setup time before
+// the next STEP edge (burst mode used to rewrite DIR and wait 5 us on every
+// move). Every DIR write must go through here, or _dir_out goes stale.
+bool FastNonAccelStepper::set_dir(bool forward) {
+    const int8_t level = forward ? (_dir_level_forward_b ? 1 : 0) : (_dir_level_backward_b ? 1 : 0);
+    if (level == _dir_out) return false;
+    gpio_ll_set_level(&GPIO, (gpio_num_t)_dir_pin, (uint32_t)level);
+    _dir_out = level;
+    delayMicroseconds(DIR_SETUP_US);
+    return true;
 }
 
 void FastNonAccelStepper::set_continuous_mode(uint32_t period_us) {
@@ -289,7 +297,7 @@ void FastNonAccelStepper::stream_to(long target_pos) {
     if (abs_remaining > 20 && pos == _stall_last_pos) {
         if (++_stall_samples == 20) {
             int16_t ctrl = 0;
-            pcnt_get_counter_value(PCNT_UNIT_1, &ctrl);
+            ctrl = (int16_t)pcnt_ll_get_count(&PCNT, 1);
             _stall.remaining = remaining;
             _stall.dir = dir;
             _stall.run_dir = _run_dir;
@@ -323,10 +331,9 @@ void FastNonAccelStepper::stream_to(long target_pos) {
         }
         const int64_t period_us = _pwm_freq ? (int64_t)(1000000UL / _pwm_freq) + 1 : 1000;
         if (esp_timer_get_time() - _stop_time_us < period_us + DIR_SETUP_US) return;  // still finishing
-        digitalWrite(_dir_pin, dir > 0 ? _dir_level_forward_b : _dir_level_backward_b);
+        set_dir(dir > 0);
         _run_dir = dir;
         _reversing = false;
-        delayMicroseconds(DIR_SETUP_US);
     }
     arm_control_counter(dir, (int16_t)abs_remaining);
     const uint64_t rate = (uint64_t)abs_remaining * 1000000ULL / _cont_period_us;
@@ -335,7 +342,7 @@ void FastNonAccelStepper::stream_to(long target_pos) {
     // every moving sample: harmless while running (START_NO_STOP keeps it running),
     // restarts a timer that stopped whatever the flag says
     _is_running = true;
-    mcpwm_start(MCPWM_UNIT_0, MCPWM_TIMER_0);
+    mcpwm_ll_timer_set_start_stop_command(&MCPWM0, 0, MCPWM_TIMER_START_NO_STOP);
 }
 
 void FastNonAccelStepper::move_to(long target_pos, bool blocking) {
@@ -376,7 +383,7 @@ long FastNonAccelStepper::get_current_position() const {
     int16_t pulse_count = 0;
     do {
         overflow_before = _overflow_count;
-        pcnt_get_counter_value(PCNT_UNIT_0, &pulse_count);
+        pulse_count = (int16_t)pcnt_ll_get_count(&PCNT, 0);  // register read, no driver lock
         overflow_after = _overflow_count;
     } while (overflow_before != overflow_after);
     return ((long)overflow_after * (long)PCNT_MIN_MAX_THRESHOLD) + (long)pulse_count - _zero_position_i32;
@@ -488,7 +495,7 @@ void IRAM_ATTR FastNonAccelStepper::control_pcnt_isr(void* arg) {
 
 void FastNonAccelStepper::force_stop() {
     // stop mcpwm (STOP_EMPTY: the running period completes, no pulse is cut short)
-    mcpwm_stop(MCPWM_UNIT_0, MCPWM_TIMER_0);
+    mcpwm_ll_timer_set_start_stop_command(&MCPWM0, 0, MCPWM_TIMER_STOP_EMPTY);  // = mcpwm_stop(), without lock/checks
     _is_running = false;
     _stop_time_us = esp_timer_get_time();
 }
@@ -531,15 +538,9 @@ void FastNonAccelStepper::keep_running_in_dir(bool forward_dir, uint32_t speed) 
 
     set_max_speed(speed);
 
-    if (forward_dir) {
-        digitalWrite(_dir_pin, _dir_level_forward_b);
-    } else {
-        digitalWrite(_dir_pin, _dir_level_backward_b);
-    }
-
-    delayMicroseconds(5);
+    set_dir(forward_dir);
     _is_running = true;
-    mcpwm_start(MCPWM_UNIT_0, MCPWM_TIMER_0);
+    mcpwm_ll_timer_set_start_stop_command(&MCPWM0, 0, MCPWM_TIMER_START_NO_STOP);
 }
 
 void FastNonAccelStepper::keep_running_forward(uint32_t speed) {
